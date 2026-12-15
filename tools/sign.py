@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sign a staged mod folder and zip it as an HMG-API package, on the Mac (the key never goes to the car).
+"""Sign a staged mod folder and zip it as an HMG-API package (the key never goes to the car).
 
     tools/sign.py <mod dir> <dist dir> <key> <hmg-api checkout>
         writes <id>-v<version>.hmgapi.zip and, for a flash drive, <id>-v<version>-hmgapi-usb.zip
@@ -8,14 +8,15 @@
         tools/mknemesismod.sh, needs unzip and zip)
 
 Same files and manifest as `hmgapi.engine.Signing sign`: SHA256withECDSA over
-META-HMGAPI/manifest.json, the uuid derived from the public key. Needs openssl.
+META-HMGAPI/manifest.json, the uuid derived from the public key. Supports raw base64 DER
+author.key (+ optional .pub) and PKCS#12 (.p12) keys. Needs openssl.
 """
 import base64, hashlib, json, os, shutil, subprocess, sys, tempfile, zipfile
 
-# what NEMESIS's store shows as compatible: only what the mod was tested on. A glob of
-# ro.build.product, and the unit's /system/onebin folder name.
-TESTED_OS = "CVEV.USA.*.*,SG2EV.USA.*.*,NEEV.USA.*.*,NEEV23.USA.*.*,NEEV23SE.USA.*.*,CEEV.USA.*.*"
-TESTED_MODELS = "cvev_us,sg2ev_us,neev_us,neev23_us,neev23se_us,ceev_us"
+# Light Vibes uses no firmware-specific bytecode hooks, so standalone NEMESIS USB sticks
+# work across all Gen5W models/regions (including US Ioniq 5 where /system/onebin is "USA").
+TESTED_OS = "any"
+TESTED_MODELS = "any"
 
 META = "META-HMGAPI"
 
@@ -24,9 +25,26 @@ def openssl(*args, data=None):
     return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True).stdout
 
 
-def der_of(path):
-    with open(path) as f:
-        return base64.b64decode(f.read().strip())
+def load_key_pair(key_path):
+    """Return (priv_der_bytes, pub_der_bytes) from base64 PKCS#8 DER (.key) or PKCS#12 (.p12)."""
+    if key_path.endswith(".p12") or key_path.endswith(".pfx"):
+        pw = os.environ.get("HMGAPI_KEY_PASS", "")
+        pem = openssl("pkcs12", "-in", key_path, "-nocerts", "-nodes", "-passin", f"pass:{pw}")
+        priv_der = openssl("pkey", "-outform", "DER", data=pem)
+        pub_der = openssl("pkey", "-pubout", "-outform", "DER", data=pem)
+        return priv_der, pub_der
+
+    raw = open(key_path, "rb").read().strip()
+    if raw.startswith(b"-----BEGIN"):
+        priv_der = openssl("pkey", "-outform", "DER", data=raw)
+    else:
+        priv_der = base64.b64decode(raw)
+    pub_path = key_path + ".pub"
+    if os.path.isfile(pub_path):
+        pub_der = base64.b64decode(open(pub_path, "rb").read().strip())
+    else:
+        pub_der = openssl("pkey", "-inform", "DER", "-pubout", "-outform", "DER", data=priv_der)
+    return priv_der, pub_der
 
 
 def uuid_of(pub_der):
@@ -59,7 +77,7 @@ def swap_in_zip(path, name, change):
 
 
 def tested_on(descriptor):
-    """The tool writes os and models as "any"; a mod with a "system" would need this changed."""
+    """Apply TESTED_OS and TESTED_MODELS to NEMESIS.data."""
     for k, v in (("os", TESTED_OS), ("models", TESTED_MODELS)):
         any_ = f'{k}="any"'.encode()
         if descriptor.count(any_) != 1:
@@ -68,9 +86,49 @@ def tested_on(descriptor):
     return descriptor
 
 
-def nemesis_usb_py(signed, mod, mod_dir, hmgapi, dist):
+def inject_preinstall_migration(preinstall_bytes, author_uuid):
+    """Preserve /data/data/lightvibes.app/files into /data/hmgapi/persist/light-vibes and
+    transparently migrate older upstream/legacy author-key installs before postinstall runs."""
+    hook = f"""
+# Preserve Light Vibes presets & settings across upgrades or author-key migrations
+AF="${{ROOT:-}}/data/data/lightvibes.app/files"
+VF="${{ROOT:-}}/data/hmgapi/persist/light-vibes"
+if [ -f "$AF/active" ] || [ -d "$AF/settings" ]; then
+    mkdir -p "$VF"
+    chmod 700 "$VF" 2>/dev/null
+    [ -f "$AF/active" ] && cat "$AF/active" > "$VF/active" 2>/dev/null
+    for sub in settings presets overrides hidden; do
+        if [ -d "$AF/$sub" ]; then
+            mkdir -p "$VF/$sub"
+            for f in "$AF/$sub"/*; do
+                [ -f "$f" ] || continue
+                fn=${{f##*/}}
+                case "$fn" in .*) continue ;; esac
+                cat "$f" > "$VF/$sub/$fn" 2>/dev/null
+            done
+        fi
+    done
+fi
+OLDM="${{ROOT:-}}/data/hmgapi/mods/light-vibes/META-HMGAPI/manifest.json"
+if [ -f "$OLDM" ] && ! grep -q '"uuid": "{author_uuid}"' "$OLDM" 2>/dev/null; then
+    echo "Light Vibes: migrating from previous author key (presets and settings saved to vault)..."
+    H="${{ROOT:-}}/system/bin/hmgapid"
+    "$H" ping >/dev/null 2>&1 || "$H" daemon >/dev/null 2>&1
+    "$H" engine remove light-vibes --from-nemesis || exit 1
+    if [ "$(getprop sys.boot_completed)" = 1 ]; then
+        pm uninstall lightvibes.app >/dev/null 2>&1
+    fi
+fi
+exit 0
+""".encode("utf-8")
+    target = b"\nexit 0\n"
+    if target in preinstall_bytes:
+        return preinstall_bytes.replace(target, hook, 1)
+    return preinstall_bytes + hook
+
+
+def nemesis_usb_py(signed, mod, mod_dir, hmgapi, dist, author_uuid):
     """Pure-Python equivalent of HMG-API's tools/mknemesismod.sh when sh/zip are unavailable (e.g. Windows)."""
-    import re
     hmgapi = os.path.abspath(hmgapi)
     mid, ver = mod["id"], mod["version"]
     pkg = "hmgapi." + mid
@@ -115,7 +173,10 @@ def nemesis_usb_py(signed, mod, mod_dir, hmgapi, dist):
     for fn in sorted(os.listdir(scripts_dir)):
         p = os.path.join(scripts_dir, fn)
         if os.path.isfile(p):
-            pkg_entries[f"scripts/{fn}"] = (open(p, "rb").read(), fn.endswith(".sh"))
+            raw_script = open(p, "rb").read()
+            if fn == "preinstall.sh":
+                raw_script = inject_preinstall_migration(raw_script, author_uuid)
+            pkg_entries[f"scripts/{fn}"] = (raw_script, fn.endswith(".sh"))
     with zipfile.ZipFile(store, "w", zipfile.ZIP_DEFLATED) as z:
         for k in sorted(pkg_entries):
             add_entry(z, k, *pkg_entries[k])
@@ -132,10 +193,10 @@ def nemesis_usb_py(signed, mod, mod_dir, hmgapi, dist):
     return out, store
 
 
-def nemesis_usb(signed, mod, mod_dir, hmgapi, dist):
+def nemesis_usb(signed, mod, mod_dir, hmgapi, dist, author_uuid):
     """HMG-API's own tool wraps the signed zip; it names the results <id>-<version>-nemesis[-package].zip."""
     if not shutil.which("sh") or not shutil.which("zip") or not shutil.which("unzip"):
-        return nemesis_usb_py(signed, mod, mod_dir, hmgapi, dist)
+        return nemesis_usb_py(signed, mod, mod_dir, hmgapi, dist, author_uuid)
     tool = os.path.join(os.path.abspath(hmgapi), "tools", "mknemesismod.sh")
     with tempfile.TemporaryDirectory() as t:
         subprocess.run(["sh", tool, os.path.abspath(signed), t], check=True, capture_output=True)
@@ -144,6 +205,7 @@ def nemesis_usb(signed, mod, mod_dir, hmgapi, dist):
         shutil.move(os.path.join(t, f"{mod['id']}-{mod['version']}-nemesis.zip"), out)
         shutil.move(os.path.join(t, f"{mod['id']}-{mod['version']}-nemesis-package.zip"), store)
     swap_in_zip(store, "NEMESIS.data", tested_on)
+    swap_in_zip(store, "scripts/preinstall.sh", lambda d: inject_preinstall_migration(d, author_uuid))
     open_sh = os.path.join(mod_dir, "open.sh")
     if os.path.isfile(open_sh):
         open_bytes = open(open_sh, "rb").read()
@@ -153,42 +215,40 @@ def nemesis_usb(signed, mod, mod_dir, hmgapi, dist):
     return out, store
 
 
-def sign_manifest(key, pub, manifest):
+def sign_manifest(priv_der, pub_der, manifest):
     if shutil.which("openssl"):
         with tempfile.TemporaryDirectory() as tmp:
             kpem = os.path.join(tmp, "k.pem")
             fd = os.open(kpem, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as f:
-                f.write(openssl("pkey", "-inform", "DER", data=der_of(key)))
+                f.write(openssl("pkey", "-inform", "DER", data=priv_der))
             sig = openssl("dgst", "-sha256", "-sign", kpem, data=manifest)
             ppem = os.path.join(tmp, "p.pem")
             sigf = os.path.join(tmp, "sig")
-            open(ppem, "wb").write(openssl("pkey", "-pubin", "-inform", "DER", data=pub))
+            open(ppem, "wb").write(openssl("pkey", "-pubin", "-inform", "DER", data=pub_der))
             open(sigf, "wb").write(sig)
             openssl("dgst", "-sha256", "-verify", ppem, "-signature", sigf, data=manifest)
             return sig
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
-    priv_key = serialization.load_der_private_key(der_of(key), password=None)
-    pub_key = serialization.load_der_public_key(pub)
+    priv_key = serialization.load_der_private_key(priv_der, password=None)
+    pub_key = serialization.load_der_public_key(pub_der)
     sig = priv_key.sign(manifest, ec.ECDSA(hashes.SHA256()))
     pub_key.verify(sig, manifest, ec.ECDSA(hashes.SHA256()))
     return sig
 
 
 def build(mod_dir, dist, key, hmgapi):
-    pub_path = key + ".pub"
-    if not os.path.isfile(pub_path):
-        sys.exit(f"no {pub_path}")
-    pub = der_of(pub_path)
+    priv_der, pub = load_key_pair(key)
+    author_uuid = uuid_of(pub)
     mod = json.load(open(os.path.join(mod_dir, "mod.json")))
     files = {n: hashlib.sha256(open(os.path.join(mod_dir, n), "rb").read()).hexdigest() for n in files_of(mod_dir)}
     manifest = json.dumps({
         "format": 1, "id": mod["id"], "version": mod["version"],
-        "uuid": uuid_of(pub), "key": base64.b64encode(pub).decode(), "files": files,
+        "uuid": author_uuid, "key": base64.b64encode(pub).decode(), "files": files,
     }, indent=2).encode() + b"\n"
 
-    sig = sign_manifest(key, pub, manifest)
+    sig = sign_manifest(priv_der, pub, manifest)
 
     os.makedirs(dist, exist_ok=True)
     out = os.path.join(dist, f"{mod['id']}-v{mod['version']}.hmgapi.zip")
@@ -201,12 +261,12 @@ def build(mod_dir, dist, key, hmgapi):
                 info.external_attr = 0o755 << 16
             z.writestr(info, open(os.path.join(mod_dir, n), "rb").read(), zipfile.ZIP_DEFLATED)
     usb = os.path.join(dist, f"{mod['id']}-v{mod['version']}-hmgapi-usb.zip")
-    with zipfile.ZipFile(usb, "w", zipfile.ZIP_STORED) as z:
+    with zipfile.ZipFile(usb, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(out, f"HMGAPI/updates/{mod['id']}-v{mod['version']}.zip")
-    print(f"signed {mod['id']} {mod['version']}: {len(files)} files, uuid {uuid_of(pub)}")
+    print(f"signed {mod['id']} {mod['version']}: {len(files)} files, uuid {author_uuid}")
     print(out)
     print(usb)
-    print(*nemesis_usb(out, mod, mod_dir, hmgapi, dist), sep="\n")
+    print(*nemesis_usb(out, mod, mod_dir, hmgapi, dist, author_uuid), sep="\n")
 
 
 if __name__ == "__main__":

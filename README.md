@@ -6,24 +6,24 @@ stops, or Siri or a phone call comes in, your own colour and brightness come bac
 
 What's new in each version is in the [changelog](CHANGELOG.md).
 
-**[Download the latest release](https://github.com/dibble9012/light-vibes/releases/latest)**
+**[Download the latest release](https://github.com/lemoyneiv/light-vibes/releases/latest)**
 
-Supports the Kia EV6, Kia Niro EV (2023), Hyundai Ioniq 5 and Hyundai Ioniq 6 (USA Gen5W head units). Light Vibes detects
+Supports Kia and Hyundai Gen5W head units (including Kia EV6, Kia Niro EV, Hyundai Ioniq 5 and Hyundai Ioniq 6). Light Vibes detects
 the car and uses its own factory ambient colours (64 custom wheel colours on Kia; 64 custom wheel colours plus all 10 official `0x01xx` mood-theme stock colours—including Healing Forest emerald green, Mindful Teal, Ocean Blue, Marigold Gold, Vivid Orchid and Dream Purple—on Hyundai).
 
 ## Install
 
-You need HMG-API 1.0.0 or later on the car first. Both methods use a USB flash drive. Download
+You need HMG-API 1.1.0 or later on the car first. Both methods use a USB flash drive. Download
 the file for your method from the
-[latest release](https://github.com/dibble9012/light-vibes/releases/latest), listed under **Assets**.
+[latest release](https://github.com/lemoyneiv/light-vibes/releases/latest), listed under **Assets**.
 
 ADB over USB has to be off, or the port can't read the drive.
 
 ### With the HMG-API app
 
-1. Download `light-vibes-v0.7.0-hmgapi-usb.zip`.
+1. Download `light-vibes-v0.8.0-hmgapi-usb.zip`.
 2. Unzip it onto the top level of a FAT32 flash drive, so the drive has
-   `HMGAPI/updates/light-vibes-v0.7.0.zip`.
+   `HMGAPI/updates/light-vibes-v0.8.0.zip`.
 3. Plug the drive into the car and install the mod from the updates page in the HMG-API app.
 4. Tap **Apply changes** in the app, then **Restart unit**. The Light Vibes tile appears on the
    home screen after the restart.
@@ -32,14 +32,14 @@ To remove the mod, use the HMG-API app.
 
 ### With NEMESIS
 
-1. Download `light-vibes-v0.7.0-nemesis-usb.zip`.
+1. Download `light-vibes-v0.8.0-nemesis-usb.zip`.
 2. Unzip it onto the top level of a FAT32 or exFAT flash drive, so the drive has `NEMESIS.data`
    and the `packages` folder at its top level. Keep only one NEMESIS package on the drive.
 3. Once Android is up, plug the drive into the car and confirm the install of "Light Vibes".
 4. Restart the head unit, then take the drive out. The Light Vibes tile appears on the home screen
    after the restart.
 
-HMG-API installs and applies the mod for you. To remove it, uninstall the package in NEMESIS
+HMG-API installs and applies the mod for you (and preserves your saved presets and settings across upgrades). To remove it, uninstall the package in NEMESIS
 Manager.
 
 ## Using it
@@ -138,9 +138,9 @@ the next start.
 | Source | Status |
 |---|---|
 | Apple CarPlay | Works |
+| Android Auto | Works |
+| Bluetooth & USB music | Works |
 | Audio the head unit plays itself, such as Sounds of Nature | Works |
-| USB and Bluetooth music | Expected to work, not measured |
-| Android Auto | Not measured |
 | AM/FM radio, SiriusXM | Not supported |
 
 AM/FM and SiriusXM never reach any part of the head unit the mod can read, except the cabin
@@ -150,11 +150,10 @@ microphone hearing the speakers, and the mod doesn't use the microphone.
 
 Tried on the car (Kia EV6 & Hyundai Ioniq 5):
 
-- CarPlay music across Synesthesia, Phase Pulse, Phase Drift, Duet, Ember, Night Drive, Spectrum, Beat and Pulse, presets and colours, and the live meter
+- Apple CarPlay, Android Auto, Bluetooth, USB and Sounds of Nature across Synesthesia, Phase Pulse, Phase Drift, Duet, Ember, Night Drive, Spectrum, Beat and Pulse, presets and colours, and the live meter
 - Hyundai Ioniq 5 custom 64-colour wheel plus all 10 official `0x01xx` mood-theme stock colours, USB diagnostic report exports, and 20-second USB audio/CSV tuning captures
 - Speed and Power while driving, and Efficiency's car average (it matches the cluster)
 - Pulse's Drive Mode and Set as ambient light color, and putting your settings back when Light Vibes stops
-- Sounds of Nature
 - Adding and removing bands, and making and deleting presets
 
 Not tried on the car yet:
@@ -168,33 +167,34 @@ Not tried on the car yet:
 Open **⋮ > LED testing & color capture** at the top of the left preset rail while parked. Everything runs locally and saves directly to a USB stick in `Light Vibes reports/` (with no QR codes or external links):
 
 - **15-second LED & brightness test:** cycles Red, Green and Blue, then Low (`1`), High (`10`) and Mid (`5`) brightness while listing each step live, restores your own ambient colour and brightness, shows an on-screen diagnosis, and saves `light-vibes-report-YYYYMMDD-HHMM.txt` to USB (also kept locally at `/data/hmgapi/public/light-vibes/report.txt`).
-- **Capture current:** reads the lamp's live 16-bit RGB (`0x01xx` stock or wheel), brightness, Dimmed-in-Dark and Drive Mode link in ~0.4 s, displays a live swatch on screen, and appends a timestamped line to `Light Vibes reports/captured-colors.txt` on USB.
+- **Capture current:** reads the lamp's live 16-bit RGB (`0x01xx` stock or wheel), brightness, Dimmed-in-Dark and Drive Mode link in ~30 ms, displays a live swatch on screen, and appends a timestamped line to `Light Vibes reports/captured-colors.txt` on USB.
 - **Auto-capture:** polls `SYS_SML_STATUS_M_RESP` at 1 Hz in the background so you can switch to the car's native **Ambient Light** menu and tap through stock swatches—or cycle **Eco / Normal / Sport** Drive Modes—and automatically log every unique colour to `captured-colors.txt` on USB.
 
 ## How it works
 
-- **Audio tap.** CarPlay and the head unit's own audio play out on ALSA `card0` device 2 (`I2S_3`),
+- **Audio tap.** CarPlay, Android Auto, Bluetooth, USB and the head unit's own audio play out on ALSA `card0` device 2 (`I2S_3`),
   at 48 kHz and 44.1 kHz. The I2S controller's mixer switch `Device2 Tx to Rx Internal Loopback Mode`
   copies the outgoing audio into the same link's capture side, `pcmC0D2c`. The service switches it
   on and reads it. What you hear is unchanged, and nothing is recorded or saved unless you tap
   **Record 20s clip to USB** on the Tuning tab.
-- **Hands off Siri and calls.** They record from `pcmC0D0c` and switch the playback side to a lower
+- **Hands off Siri, Assistant and calls.** They record from `pcmC0D0c` and switch the playback side to a lower
   rate. The service lets go of `pcmC0D2c` within about 80 ms when the playback side isn't running at
   44.1 or 48 kHz.
-- **Lamp control** (`service call com.hkmc.micom.system`, `com.hkmc.micom.ISystemService`):
-  `76` requestSMLStatus, `77` setSMLConfiguration(mode, data) with mode 5 for brightness and mode 9 for
-  drive-mode-linked colour, and `78` setSMLRGB(byte[2] r, byte[2] g, byte[2] b). The lamp only reliably
-  accepts its factory 64-colour custom wheel (plus `0x01xx` stock mood colours on Hyundai), which differs between Kia and Hyundai (`VehicleSettings.apk`);
-  both `lightvibesd` and the app auto-detect the vehicle palette (`kia` or `hyundai`, overridable via a
-  `palette` setting file). Custom colours are ignored while drive-mode colour is on, so the service turns
-  it off while it drives the lamp and restores it afterwards. Commands go through a persistent helper
-  (`LampHelper`, run with `app_process`) that keeps the service's binder, falling back to `service call`.
+- **Zero-fork lamp & EV telemetry helper (`LampHelper`).** Commands to `com.hkmc.micom.system` (`76` requestSMLStatus,
+  `77` setSMLConfiguration for brightness/dim/drive-mode link, `78` setSMLRGB) and batched 4 Hz EV energy samples from
+  `com.hkmc.micom.hev` (`IHEVService` call `3`) run over cached Binder connections inside `LampHelper` (`app_process`),
+  falling back to `service call` if needed. Both `lightvibesd` and the app auto-detect the vehicle palette (`kia` or `hyundai`,
+  overridable via a `palette` setting file).
+- **Parked standby & HMG-API lock.** Every second `lightvibesd` checks `power` and `parked` on `@hmgapi-vehicle` (and HMG-API's
+  `block_ambient_light` setting). Once parked after ignition-off or in Dark Standby, it restores your base colour, turns off ALSA
+  loopback, flushes drive history, and stops `LampHelper` until the car wakes.
 - **Analysis.** Zero-lag time-domain bandpass onset detection plus a right-aligned 1024-sample Hann window
-  (2048-point FFT) every 512 samples (10.7 ms at 48 kHz), for beats, auto-adapting bands and loudness.
+  (2048-point FFT with precomputed twiddle tables and a zero-audio fast path) every 512 samples (10.7 ms at 48 kHz), for beats, auto-adapting bands and loudness.
 - **Speed.** Every 500 ms the service asks HMG-API's vehicle service for `speed`, then walks around
   the colour wheel between your two colours, leaving out the pale ones.
-- **Settings.** The app writes one-value files in its own folder, and `lightvibesd` applies them
-  within half a second. The app's tile is added by HMG-API's launcher hook.
+- **Settings & persistent vault.** The app writes one-value files in its own folder (guarded by an atomic `.writing` marker),
+  applied within 150 ms and mirrored to `/data/hmgapi/persist/light-vibes` so custom presets and settings survive APK reinstalls.
+  The app's tile is added by HMG-API's launcher hook.
 
 - **Lamp check.** Lamp commands get no answer, so the service asks the lamp what it's showing about 5 seconds
   after it takes over and writes the result to its log, along with how loud each session was and how many commands it sent.
@@ -205,16 +205,16 @@ The log is at `/data/hmgapi/logs/light-vibes/lightvibesd.log`.
 
 You need `zig` (`brew install zig`), a JDK, the Android SDK with `build-tools` and
 `platforms;android-19`, git, python3, openssl, unzip and zip, plus a checkout of
-[HMG-API](https://github.com/VysseCodes/HMG-API), whose `tools/mknemesismod.sh` makes the NEMESIS
+[HMG-API](https://github.com/Open-HMG/HMG-API), whose `tools/mknemesismod.sh` makes the NEMESIS
 package. tinyalsa is cloned into `third_party/` at a pinned commit.
 
 ```bash
 HMGAPI_DIR=../HMG-API ./build.sh
 ```
 
-This writes the two release files to `dist/`, along with `light-vibes-v0.7.0.hmgapi.zip`, the signed
-mod inside them, and `light-vibes-v0.7.0-nemesis-package.zip`, the file to upload to the NEMESIS
-Package Store. It signs the mod with `~/.hmgapi/author.key` and the app with
+This writes the two release files to `dist/`, along with `light-vibes-v0.8.0.hmgapi.zip`, the signed
+mod inside them, and `light-vibes-v0.8.0-nemesis-package.zip`, the file to upload to the NEMESIS
+Package Store. It signs the mod with `~/.hmgapi/author.key` (or a `.p12` key via `HMGAPI_KEY`) and the app with
 `~/.hmgapi/light-vibes-app.keystore`, which it makes on the first build. Updates must be signed with
 the same keys as the first install.
 

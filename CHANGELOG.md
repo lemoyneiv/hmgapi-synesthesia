@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.0
+
+### Zero-fork Binder telemetry & parked standby
+- **Zero-fork EV telemetry (`LampHelper`):** moved 4 Hz motor power, regen, odometer, climate draw and efficiency queries off `/system/bin/service` subprocesses and into `LampHelper`'s cached `com.hkmc.micom.hev` Binder connection as a single batched IPC call—eliminating ~72,000 process forks per hour while driving.
+- **Parked & Dark Standby awareness (`@hmgapi-vehicle`):** `lightvibesd` now tracks `power` and `parked` from HMG-API's vehicle service. Music modes keep reacting in accessory/delay power (`adm` / `logic_on`) until the driver opens the door, then automatically restore the base lamp colour, switch off ALSA loopback, flush drive history, and shut down `LampHelper` (~38 MB RAM freed) during parked/Home Wi-Fi Dark Standby.
+- **HMG-API ambient-light lock integration:** honours HMG-API's **Allow mods to control ambient lighting** toggle (`block_ambient_light`), releasing the lamp and standing by cleanly whenever blocked.
+
+### Faster response & lower CPU
+- **14× faster lamp readback:** adaptive early polling (`25 ms` initial check instead of a fixed `400 ms` wait) cuts music takeover, LED test steps and live stock colour captures from ~400 ms to ~25–30 ms.
+- **Precomputed DSP & zero-audio fast path:** precomputed static 2048-point FFT bit-reversal/twiddle tables, Synesthesia pink-noise/log-octave tables, and a digital-silence fast path bypass the 2048-point FFT while audio is paused, while checking mixer readback (`get_loopback()`) before touching the ALSA loopback switch.
+
+### Standalone upgrade & UI polish
+- **Persistent preset & settings vault (`/data/hmgapi/persist/light-vibes`):** automatically backs up and restores custom presets, built-in overrides, hidden markers, and active settings across APK reinstalls and author-key migrations, with atomic `.writing` lock coordination between the app and daemon.
+- **Universal Gen5W NEMESIS packaging:** removed legacy `/system/onebin` region lockouts so standalone NEMESIS USB sticks install cleanly on all Gen5W models (including US Hyundai Ioniq 5), and added PKCS#12 (`.p12`) signing support alongside DER author keys.
+- **Live meter polish:** enabled live speed/power `Now:` badge updates on the **Night Drive** Color tab and eliminated 2-second meter socket reconnect churn while music is paused.
+
 ## 0.7.0
 
 ### Authors

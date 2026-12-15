@@ -1005,6 +1005,209 @@ int main(void) {
         assert(!stat(spath2, &sst) && sst.st_size > 200);
         assert(!stat(ts_path, &tst) && tst.st_size > 10);
         assert(analyze_file(wpath) == 0);              /* --analyze parses the captured RIFF/WAVE file directly */
+
+        /* 9. v0.8.0 optimizations: batched LampHelper IPC, preset vault migration, .writing lock, cabin dormancy, block_ambient_light, silent_fast DSP */
+        C.dry = 0;
+        {   /* 9a. Batched zero-fork LampHelper lamp + HEV IPC & idle stop/restart */
+            char hscript[200], hlog[200], saved_svc[sizeof C.service_bin];
+            snprintf(hscript, sizeof hscript, "%s/mock_helper.sh", lamp_dir);
+            snprintf(hlog, sizeof hlog, "%s/helper.log", lamp_dir);
+            snprintf(saved_svc, sizeof saved_svc, "%s", C.service_bin);
+            snprintf(C.service_bin, sizeof C.service_bin, "/nonexistent/service");
+            FILE *hf = fopen(hscript, "w");
+            assert(hf);
+            fprintf(hf,
+                "#!/bin/sh\n"
+                "echo ready\n"
+                "while IFS= read -r line; do\n"
+                "  echo \"$line\" >> '%s'\n"
+                "  case \"$line\" in\n"
+                "    hev\\ *)\n"
+                "      out='hev'\n"
+                "      for f in ${line#hev }; do\n"
+                "        case \"$f\" in\n"
+                "          71) out=\"$out -42\" ;;\n"
+                "          72) out=\"$out 180\" ;;\n"
+                "          89) out=\"$out 55\" ;;\n"
+                "          90) out=\"$out 15\" ;;\n"
+                "          44) out=\"$out 1\" ;;\n"
+                "          31) out=\"$out 12345\" ;;\n"
+                "          66) out=\"$out 420\" ;;\n"
+                "          12) out=\"$out 2\" ;;\n"
+                "          1)  out=\"$out 2\" ;;\n"
+                "          2)  out=\"$out 34\" ;;\n"
+                "          *)  out=\"$out x\" ;;\n"
+                "        esac\n"
+                "      done\n"
+                "      echo \"$out\"\n"
+                "      ;;\n"
+                "    *sync*) echo ok ;;\n"
+                "  esac\n"
+                "done\n", hlog);
+            fclose(hf);
+            chmod(hscript, 0755);
+
+            helper_stop();
+            helper_failed = 0;
+            helper_cmd_override = hscript;
+            light_rgb(12, 34, 56, 1);
+            assert(helper_pid > 0);
+            pid_t first_hpid = helper_pid;
+            long long hv = 0;
+            assert(hev_status(71, &hv) && hv == -42);   /* negative net motor Wh preserved */
+            assert(!hev_status(99, &hv));               /* 'x' (-1) treated as unavailable */
+            trip_begin();
+            energy_sample(1);                           /* single 8-flag batch over pipe, zero service forks */
+            assert(en.have_prev && en.prev[0] == -42 && en.prev[1] == 180 && en.odo == 12345 && en.ready == 1);
+            double aeff = 0;
+            assert(read_avg_eff(&aeff, 0) && fabs(aeff - 3.4) < 0.01);
+
+            helper_stop_idle();                         /* parked standby frees LampHelper and allows clean wake */
+            assert(helper_pid == 0 && helper_failed == 0);
+            assert(hev_status(72, &hv) && hv == 180 && helper_pid > 0 && helper_pid != first_hpid);
+
+            helper_stop();
+            helper_cmd_override = NULL;
+            helper_failed = 0;
+            snprintf(C.service_bin, sizeof C.service_bin, "%s", saved_svc);
+        }
+        {   /* 9b. Persistent preset & settings vault + atomic .writing lock */
+            char apkg[200], afiles[220], aset[240], apres[240], aovr[240], ahid[240], vdir[200], p[280];
+            snprintf(apkg, sizeof apkg, "%s/apppkg", lamp_dir);
+            snprintf(afiles, sizeof afiles, "%s/files", apkg);
+            snprintf(aset, sizeof aset, "%s/settings", afiles);
+            snprintf(apres, sizeof apres, "%s/presets", afiles);
+            snprintf(aovr, sizeof aovr, "%s/overrides", afiles);
+            snprintf(ahid, sizeof ahid, "%s/hidden", afiles);
+            snprintf(vdir, sizeof vdir, "%s/vault", lamp_dir);
+            mkdir(apkg, 0755); mkdir(afiles, 0755); mkdir(aset, 0755);
+            mkdir(apres, 0755); mkdir(aovr, 0755); mkdir(ahid, 0755);
+
+            snprintf(p, sizeof p, "%s/active", afiles); write_file(p, "MyNight\n");
+            snprintf(p, sizeof p, "%s/mode", aset); write_file(p, "ember\n");
+            snprintf(p, sizeof p, "%s/MyNight.conf", apres); write_file(p, "name=My Night\nmode=ember\n");
+            snprintf(p, sizeof p, "%s/OldTemp.conf", apres); write_file(p, "name=Old\nmode=beat\n");
+            snprintf(p, sizeof p, "%s/synesthesia.conf", aovr); write_file(p, "syn_shift=90\n");
+            snprintf(p, sizeof p, "%s/glow", ahid); write_file(p, "1\n");
+
+            const char *prev_vault = vault_dir, *prev_set = settings_dir;
+            vault_dir = vdir;
+            settings_dir = aset;
+
+            /* .writing lock prevents torn mid-preset config_stamp() updates */
+            long long st0 = config_stamp();
+            assert(st0 > 0);
+            char lockp[260]; snprintf(lockp, sizeof lockp, "%s/.writing", aset);
+            write_file(lockp, "1\n");
+            usleep(15 * 1000);
+            snprintf(p, sizeof p, "%s/ember_theme", aset); write_file(p, "2\n");
+            assert(config_stamp() == st0);
+            assert(app_tree_stamp(afiles) == -1);
+            assert(vault_save_files(afiles) == 0);      /* vault refuses mid-write snapshot too */
+            unlink(lockp);
+            long long st1 = config_stamp();
+            assert(st1 > st0);
+
+            /* save vault, then delete OldTemp.conf and re-save to verify pruning */
+            assert(vault_save_files(afiles) == 1);
+            snprintf(p, sizeof p, "%s/OldTemp.conf", apres); unlink(p);
+            assert(vault_save_files(afiles) == 1);
+            snprintf(p, sizeof p, "%s/presets/OldTemp.conf", vdir);
+            assert(access(p, F_OK) != 0);
+
+            /* simulate pm uninstall wiping /data/data/lightvibes.app/files on cert migration */
+            char wipe[260]; snprintf(wipe, sizeof wipe, "rm -rf '%s'", afiles);
+            assert(!system(wipe));
+            assert(strstr(active_dir(), "/vault/settings") != NULL);   /* seamless fallback before restore */
+            assert(vault_restore_files(afiles) == 1);
+            assert(!strcmp(active_dir(), aset));
+            snprintf(p, sizeof p, "%s/MyNight.conf", apres); assert(access(p, R_OK) == 0);
+            snprintf(p, sizeof p, "%s/synesthesia.conf", aovr); assert(access(p, R_OK) == 0);
+            snprintf(p, sizeof p, "%s/glow", ahid); assert(access(p, R_OK) == 0);
+
+            vault_dir = prev_vault;
+            settings_dir = prev_set;
+        }
+        {   /* 9c. @hmgapi-vehicle cabin power/parked dormancy & block_ambient_light */
+            char vsock[160], bfile[160];
+            snprintf(vsock, sizeof vsock, "%s/veh.sock", lamp_dir);
+            snprintf(bfile, sizeof bfile, "%s/block_ambient_light", lamp_dir);
+            unlink(vsock);
+            int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+            assert(srv >= 0);
+            struct sockaddr_un sa; memset(&sa, 0, sizeof sa); sa.sun_family = AF_UNIX;
+            snprintf(sa.sun_path, sizeof sa.sun_path, "%s", vsock);
+            assert(!bind(srv, (struct sockaddr *)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(vsock) + 1)));
+            assert(!listen(srv, 8));
+
+            static const char *const replies[4] = {
+                "power on\nparked 0\n",
+                "power adm\nparked 0\n",
+                "power adm\nparked 1\n",
+                "power delay_mode\nparked 0\n"
+            };
+            pid_t spid = fork();
+            if (spid == 0) {
+                for (int i = 0; i < 4; i++) {
+                    int c = accept(srv, NULL, NULL);
+                    if (c < 0) _exit(1);
+                    char req[64]; ssize_t r = recv(c, req, sizeof req - 1, 0); (void)r;
+                    (void)send(c, replies[i], strlen(replies[i]), MSG_NOSIGNAL);
+                    close(c);
+                }
+                close(srv);
+                _exit(0);
+            }
+            close(srv);
+            const char *prev_vsock = vehicle_sock_name, *prev_blk = block_light_path;
+            vehicle_sock_name = vsock;
+            block_light_path = bfile;
+
+            last_cabin_poll_ms = 0; poll_cabin_state();
+            assert(cabin_power_on == 1 && cabin_dormant == 0);
+            last_cabin_poll_ms = 0; poll_cabin_state();
+            assert(cabin_power_on == 0 && cabin_dormant == 0);   /* adm before door open: music kept, HEV paused */
+            last_cabin_poll_ms = 0; poll_cabin_state();
+            assert(cabin_power_on == 0 && cabin_dormant == 1);   /* adm + parked: full standby */
+            last_cabin_poll_ms = 0; poll_cabin_state();
+            assert(cabin_power_on == 0 && cabin_dormant == 1);   /* delay_mode (Dark Standby): full standby */
+
+            int st = 0; waitpid(spid, &st, 0);
+            unlink(vsock);
+
+            assert(ambient_blocked() == 0);
+            write_file(bfile, "1\n");
+            assert(ambient_blocked() == 1);
+            unlink(bfile);
+
+            vehicle_sock_name = prev_vsock;
+            block_light_path = prev_blk;
+            cabin_power_on = 1; cabin_dormant = 0;
+        }
+        {   /* 9d. silent_fast digital-zero DSP fast-path preserves BPM silence reset and wakes instantaneously */
+            Ana az; ana_init(&az);
+            long long sidx = 0;
+            for (int blk = 0; blk < 260; blk++) {
+                long long t = blk * 1000LL * PERIOD / rate;
+                for (int i = 0; i < PERIOD; i++, sidx++) {
+                    double ts = sidx / (double)rate, ph = fmod(ts, 0.5);
+                    short s16 = (short)lround((0.12 * sin(2 * M_PI * 220.0 * ts) + 0.55 * sin(2 * M_PI * 75.0 * ph) * exp(-ph * 22.0)) * 18000.0);
+                    pcm_buf[i * CH] = pcm_buf[i * CH + 1] = s16;
+                }
+                ana_block(&az, pcm_buf, PERIOD, t);
+            }
+            assert(az.bpm_conf > 0.25 && az.zero_frames == 0);
+            memset(pcm_buf, 0, sizeof(short) * PERIOD * CH);
+            Frame fz = {0};
+            for (int blk = 260; blk < 360; blk++) {
+                long long t = blk * 1000LL * PERIOD / rate;
+                fz = ana_block(&az, pcm_buf, PERIOD, t);
+            }
+            assert(az.zero_frames >= NFFT * 4 && fz.db <= -89.9 && az.bpm == 0.0 && az.bpm_conf == 0.0);
+            pcm_buf[0] = 6000;
+            fz = ana_block(&az, pcm_buf, PERIOD, 361 * 1000LL * PERIOD / rate);
+            assert(az.zero_frames == 0 && fz.db > -80.0);
+        }
     }
 
     char rm[120]; snprintf(rm, sizeof rm, "rm -rf %s", lamp_dir); assert(!system(rm));

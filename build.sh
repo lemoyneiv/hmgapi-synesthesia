@@ -16,11 +16,14 @@ TINY=third_party/tinyalsa
 TINY_REV=a7cd26a17fe2add2ff38d2f281ed0b919187a068   # tinyalsa master as built and tested on the car (2026-11-01)
 if [ -n "${ANDROID_HOME:-}" ]; then SDK=$ANDROID_HOME
 elif [ -d "$HOME/android-sdk" ]; then SDK=$HOME/android-sdk
+elif [ -d /opt/android-sdk ]; then SDK=/opt/android-sdk
+elif [ -d "$HOME/Android" ]; then SDK=$HOME/Android
 else SDK=/opt/homebrew/share/android-commandlinetools; fi
 BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
-ANDROID_JAR=$SDK/platforms/android-19/android.jar
+if [ -f "$SDK/platforms/android-19/android.jar" ]; then ANDROID_JAR=$SDK/platforms/android-19/android.jar
+else ANDROID_JAR=$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -1); fi
 AUTHOR_KEY=${HMGAPI_KEY:-$HOME/.hmgapi/author.key}
-if [ -z "${HMGAPI_DIR:-}" ]; then     # a checkout of github.com/VysseCodes/HMG-API, for tools/mknemesismod.sh
+if [ -z "${HMGAPI_DIR:-}" ]; then     # a checkout of github.com/Open-HMG/HMG-API, for tools/mknemesismod.sh
     if [ -d third_party/HMG-API ]; then HMGAPI_DIR=third_party/HMG-API; else HMGAPI_DIR=../HMG-API; fi
 fi
 APP_KEYSTORE=$HOME/.hmgapi/light-vibes-app.keystore
@@ -42,9 +45,13 @@ MIX="$TINY/src/mixer.c $TINY/src/mixer_hw.c $TINY/src/snd_card_plugin.c"
 mkdir -p build dist
 echo "== ARM binaries"
 $ZIGCC $ARM -o build/lightvibesd src/lightvibesd.c $PCM $TINY/src/mixer.c $TINY/src/mixer_hw.c -lm
-$ZIGCC $ARM -o build/ambcap    src/tools/ambcap.c $PCM -lm
-$ZIGCC $ARM -o build/ambmix    src/tools/ambmix.c $MIX -lm
-ls -l build/lightvibesd build/ambcap build/ambmix
+if [ "${1:-}" = tools ]; then
+    $ZIGCC $ARM -o build/ambcap    src/tools/ambcap.c $PCM -lm
+    $ZIGCC $ARM -o build/ambmix    src/tools/ambmix.c $MIX -lm
+    ls -l build/lightvibesd build/ambcap build/ambmix
+else
+    ls -l build/lightvibesd
+fi
 
 echo "== settings app"
 A=build/app

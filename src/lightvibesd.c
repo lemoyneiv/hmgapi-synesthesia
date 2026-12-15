@@ -56,7 +56,7 @@
 #include <pthread.h>
 #include <tinyalsa/asoundlib.h>
 
-#define VERSION "0.7.0"
+#define VERSION "0.8.0"
 #define MAX_RATE 48000
 static int rate = MAX_RATE;   /* the capture side only runs at the rate playback is using */
 #define SOURCE_START_MS 2000  /* Android-mixer audio must last this long: it also carries short system sounds */
@@ -96,6 +96,9 @@ static double vivid_hue[MAXWHEEL];
 static const char *active_palette = "kia";
 static const char *build_prop_path = "/system/build.prop";
 static const char *hmgapi_json_path = "/data/hmgapi/settings/hmgapi.json";
+static const char *block_light_path = "/data/hmgapi/settings/allow/block_ambient_light";
+static const char *vault_dir = "/data/hmgapi/persist/light-vibes";
+static const char *vehicle_sock_name = "hmgapi-vehicle";
 
 /* ---------- config ---------- */
 static const char *log_path = "/data/hmgapi/logs/light-vibes/lightvibesd.log";
@@ -451,11 +454,17 @@ static int beat_pulse_enabled(void) {
         && (!strcmp(C.mode, "spectrum") || !strcmp(C.mode, "beat") || !strcmp(C.mode, "synesthesia") || !strcmp(C.mode, "drift"));
 }
 
-/* the app's settings folder, or the shipped defaults until the app has made it */
+/* the app's settings folder, the persistent vault across APK reinstalls, or the shipped defaults */
 static const char *settings_dir = "", *fallback_dir = "";
+static char vault_settings_buf[360];
 static const char *active_dir(void) {
     struct stat st;
-    return (!fallback_dir[0] || !stat(settings_dir, &st)) ? settings_dir : fallback_dir;
+    if (!stat(settings_dir, &st)) return settings_dir;
+    if (vault_dir && vault_dir[0]) {
+        snprintf(vault_settings_buf, sizeof vault_settings_buf, "%s/settings", vault_dir);
+        if (!stat(vault_settings_buf, &st)) return vault_settings_buf;
+    }
+    return fallback_dir[0] ? fallback_dir : settings_dir;
 }
 
 /* re-read settings when any file in the state dir changes (nanoseconds: the app can change two things within a second) */
@@ -464,9 +473,15 @@ static const char *active_dir(void) {
 #else
 #define MTIME_NS(st) ((st).st_mtim.tv_sec * 1000000000LL + (st).st_mtim.tv_nsec)
 #endif
+static long long last_stable_stamp = 0;
 static long long config_stamp(void) {
     const char *dir = active_dir();
-    long long newest = 0; DIR *d = opendir(dir); struct dirent *e; struct stat st; char p[512];
+    struct stat st; char p[512];
+    snprintf(p, sizeof p, "%s/.writing", dir);
+    if (!stat(p, &st) && (long long)time(NULL) - (long long)st.st_mtime < 5) {
+        return last_stable_stamp;   /* MainActivity.writeAllSettings() is mid-preset switch */
+    }
+    long long newest = 0; DIR *d = opendir(dir); struct dirent *e;
     while (d && (e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
         snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
@@ -474,7 +489,179 @@ static long long config_stamp(void) {
     }
     if (d) closedir(d);
     if (!stat(dir, &st) && MTIME_NS(st) > newest) newest = MTIME_NS(st);
+    last_stable_stamp = newest;
     return newest;
+}
+
+/* ---------- persistent preset & settings vault (/data/hmgapi/persist/light-vibes) ----------
+   Preserves custom presets, built-in overrides, hidden markers, active preset, and settings across
+   signing-key migrations or APK reinstalls where pm uninstall wipes /data/data/lightvibes.app/files. */
+static const char *const VAULT_SUBDIRS[4] = {"settings", "presets", "overrides", "hidden"};
+
+static void app_files_from_settings(const char *sdir, char *out, size_t n) {
+    out[0] = 0;
+    if (!sdir || !sdir[0]) return;
+    snprintf(out, n, "%s", sdir);
+    char *sl = strrchr(out, '/');
+    if (sl && !strcmp(sl + 1, "settings")) *sl = 0;
+    else out[0] = 0;
+}
+static int dir_has_entries(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *e; int found = 0;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] != '.') { found = 1; break; }
+    }
+    closedir(d);
+    return found;
+}
+static int copy_plain_file(const char *src, const char *dst, mode_t mode, uid_t uid, gid_t gid, int set_owner) {
+    int sfd = open(src, O_RDONLY | O_NOFOLLOW);
+    if (sfd < 0) return 0;
+    struct stat st;
+    if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 65536) {
+        close(sfd);
+        return 0;
+    }
+    char buf[4096], tmp[540];
+    snprintf(tmp, sizeof tmp, "%s.vtmp", dst);
+    unlink(tmp);
+    int dfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+    if (dfd < 0) { close(sfd); return 0; }
+    int ok = 1;
+    ssize_t r;
+    while ((r = read(sfd, buf, sizeof buf)) > 0) {
+        if (write(dfd, buf, (size_t)r) != r) { ok = 0; break; }
+    }
+    if (r < 0) ok = 0;
+    close(sfd);
+    if (ok) {
+        (void)fchmod(dfd, mode);
+        if (set_owner && fchown(dfd, uid, gid) != 0) { /* best-effort */ }
+    }
+    close(dfd);
+    if (!ok || rename(tmp, dst) != 0) { unlink(tmp); return 0; }
+    return 1;
+}
+static void mirror_flat_dir(const char *src_dir, const char *dst_dir, mode_t dmode, mode_t fmode,
+                            uid_t uid, gid_t gid, int set_owner, int prune_extra) {
+    DIR *sd = opendir(src_dir);
+    if (!sd) {
+        if (prune_extra) {
+            DIR *dd = opendir(dst_dir); struct dirent *de; char dp[512];
+            while (dd && (de = readdir(dd))) {
+                if (de->d_name[0] == '.') continue;
+                snprintf(dp, sizeof dp, "%s/%s", dst_dir, de->d_name);
+                unlink(dp);
+            }
+            if (dd) closedir(dd);
+        }
+        return;
+    }
+    mkdir(dst_dir, dmode);
+    chmod(dst_dir, dmode);
+    if (set_owner && chown(dst_dir, uid, gid) != 0) { /* best-effort */ }
+    struct dirent *e; char sp[512], dp[512];
+    while ((e = readdir(sd))) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(sp, sizeof sp, "%s/%s", src_dir, e->d_name);
+        snprintf(dp, sizeof dp, "%s/%s", dst_dir, e->d_name);
+        copy_plain_file(sp, dp, fmode, uid, gid, set_owner);
+    }
+    closedir(sd);
+    if (prune_extra) {
+        DIR *dd = opendir(dst_dir);
+        while (dd && (e = readdir(dd))) {
+            if (e->d_name[0] == '.') continue;
+            snprintf(sp, sizeof sp, "%s/%s", src_dir, e->d_name);
+            snprintf(dp, sizeof dp, "%s/%s", dst_dir, e->d_name);
+            struct stat st;
+            if (lstat(sp, &st) != 0 || !S_ISREG(st.st_mode)) unlink(dp);
+        }
+        if (dd) closedir(dd);
+    }
+}
+static long long app_tree_stamp(const char *app_files) {
+    if (!app_files || !app_files[0]) return 0;
+    struct stat st; char p[768];
+    snprintf(p, sizeof p, "%s/settings/.writing", app_files);
+    if (!stat(p, &st) && (long long)time(NULL) - (long long)st.st_mtime < 5) return -1;
+    long long newest = 0;
+    snprintf(p, sizeof p, "%s/active", app_files);
+    if (!stat(p, &st) && MTIME_NS(st) > newest) newest = MTIME_NS(st);
+    for (int i = 0; i < 4; i++) {
+        char sub[420]; snprintf(sub, sizeof sub, "%s/%s", app_files, VAULT_SUBDIRS[i]);
+        if (!stat(sub, &st) && MTIME_NS(st) > newest) newest = MTIME_NS(st);
+        DIR *d = opendir(sub); struct dirent *e;
+        while (d && (e = readdir(d))) {
+            if (e->d_name[0] == '.') continue;
+            snprintf(p, sizeof p, "%s/%s", sub, e->d_name);
+            if (!stat(p, &st) && MTIME_NS(st) > newest) newest = MTIME_NS(st);
+        }
+        if (d) closedir(d);
+    }
+    return newest;
+}
+static int vault_save_files(const char *app_files) {
+    if (!vault_dir || !vault_dir[0] || !app_files || !app_files[0]) return 0;
+    char p[512], vp[512]; struct stat st;
+    snprintf(p, sizeof p, "%s/settings/.writing", app_files);
+    if (!stat(p, &st) && (long long)time(NULL) - (long long)st.st_mtime < 5) return 0;
+    snprintf(p, sizeof p, "%s/active", app_files);
+    int have_active = (!lstat(p, &st) && S_ISREG(st.st_mode));
+    snprintf(p, sizeof p, "%s/settings", app_files);
+    if (!have_active && !dir_has_entries(p)) return 0;
+
+    char parent[360]; snprintf(parent, sizeof parent, "%s", vault_dir);
+    char *sl = strrchr(parent, '/');
+    if (sl && sl > parent) { *sl = 0; mkdir(parent, 0755); }
+    mkdir(vault_dir, 0700); chmod(vault_dir, 0700);
+
+    snprintf(p, sizeof p, "%s/active", app_files);
+    snprintf(vp, sizeof vp, "%s/active", vault_dir);
+    if (have_active) copy_plain_file(p, vp, 0600, 0, 0, 0);
+    else unlink(vp);
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof p, "%s/%s", app_files, VAULT_SUBDIRS[i]);
+        snprintf(vp, sizeof vp, "%s/%s", vault_dir, VAULT_SUBDIRS[i]);
+        mirror_flat_dir(p, vp, 0700, 0600, 0, 0, 0, 1);
+    }
+    return 1;
+}
+static int vault_restore_files(const char *app_files) {
+    if (!vault_dir || !vault_dir[0] || !app_files || !app_files[0]) return 0;
+    char p[512], vp[512]; struct stat st, pst;
+    snprintf(vp, sizeof vp, "%s/active", vault_dir);
+    int v_active = (!lstat(vp, &st) && S_ISREG(st.st_mode));
+    snprintf(vp, sizeof vp, "%s/settings", vault_dir);
+    if (!v_active && !dir_has_entries(vp)) return 0;
+
+    snprintf(p, sizeof p, "%s/active", app_files);
+    snprintf(vp, sizeof vp, "%s/settings", app_files);
+    if ((!lstat(p, &st) && S_ISREG(st.st_mode)) || dir_has_entries(vp)) return 0;   /* app already has its own files */
+
+    char pkg_dir[360]; snprintf(pkg_dir, sizeof pkg_dir, "%s", app_files);
+    char *sl = strrchr(pkg_dir, '/');
+    if (!sl || sl == pkg_dir) return 0;
+    *sl = 0;
+    if (lstat(pkg_dir, &pst) != 0 || !S_ISDIR(pst.st_mode)) return 0;
+    uid_t uid = pst.st_uid; gid_t gid = pst.st_gid;
+    int set_owner = (geteuid() == 0);
+
+    mkdir(app_files, 0771); chmod(app_files, 0771);
+    if (set_owner && chown(app_files, uid, gid) != 0) { /* best-effort */ }
+    if (v_active) {
+        snprintf(vp, sizeof vp, "%s/active", vault_dir);
+        snprintf(p, sizeof p, "%s/active", app_files);
+        copy_plain_file(vp, p, 0600, uid, gid, set_owner);
+    }
+    for (int i = 0; i < 4; i++) {
+        snprintf(vp, sizeof vp, "%s/%s", vault_dir, VAULT_SUBDIRS[i]);
+        snprintf(p, sizeof p, "%s/%s", app_files, VAULT_SUBDIRS[i]);
+        if (dir_has_entries(vp)) mirror_flat_dir(vp, p, 0700, 0600, uid, gid, set_owner, 0);
+    }
+    return 1;
 }
 
 /* ---------- logging: own capped log file + non-blocking stdout ---------- */
@@ -554,34 +741,59 @@ static volatile sig_atomic_t stop_flag;
 static pid_t pending_pid = 0;
 static pid_t check_pid = 0;                 /* the lamp check running in the background, if any */
 static void check_finished(int status);
-/* A persistent lamp helper (LampHelper in the app's APK, run with app_process) keeps the system service's binder and
-   sends each command in well under a millisecond, instead of starting /system/bin/service every time. If it can't
-   start, or stops answering, commands go through service call as before. */
+/* A persistent lamp & HEV Binder helper (LampHelper in the app's APK, run with app_process) caches both
+   com.hkmc.micom.system and com.hkmc.micom.hev IBinder handles so RGB/brightness commands and 4 Hz EV energy samples
+   run in well under a millisecond with zero /system/bin/service process forks. Protected by helper_mu across the main
+   audio thread and energy_thread. */
+#define HEV_SERVICE "com.hkmc.micom.hev"
+static pthread_mutex_t helper_mu = PTHREAD_MUTEX_INITIALIZER;
 static pid_t helper_pid = 0;
 static int helper_in = -1, helper_out = -1, helper_failed = 0;
+static const char *helper_cmd_override = NULL;   /* host tests: mock helper script */
 
+static void reap_helper_locked(pid_t p) {
+    if (p > 0 && p == helper_pid) {
+        helper_pid = 0;
+        if (helper_in >= 0) { close(helper_in); helper_in = -1; }
+        if (helper_out >= 0) { close(helper_out); helper_out = -1; }
+    }
+}
 static void reap(void) {
     int st; pid_t p;
     while ((p = waitpid(-1, &st, WNOHANG)) > 0) {
         if (p == pending_pid) pending_pid = 0;
         if (p == check_pid) { check_pid = 0; check_finished(st); }
         if (p == helper_pid) {
-            helper_pid = 0;
-            if (helper_in >= 0) { close(helper_in); helper_in = -1; }
-            if (helper_out >= 0) { close(helper_out); helper_out = -1; }
+            pthread_mutex_lock(&helper_mu);
+            reap_helper_locked(p);
+            pthread_mutex_unlock(&helper_mu);
         }
     }
 }
 static void wait_pending(void) { reap(); if (pending_pid) { waitpid(pending_pid, NULL, 0); pending_pid = 0; } }
-static void helper_stop(void) {
+static void helper_stop_locked(void) {
     if (helper_in >= 0) { close(helper_in); helper_in = -1; }
     if (helper_out >= 0) { close(helper_out); helper_out = -1; }
     if (helper_pid > 0) { kill(helper_pid, SIGTERM); waitpid(helper_pid, NULL, 0); helper_pid = 0; }
 }
-static int helper_wait_line(int fd, int timeout_ms, const char *want) {
-    char buf[128]; int n = 0;
+static void helper_stop(void) {
+    pthread_mutex_lock(&helper_mu);
+    helper_stop_locked();
+    pthread_mutex_unlock(&helper_mu);
+}
+/* Stop LampHelper while parked/asleep to free ~38 MB app_process RSS; allow clean restart on wake. */
+static void helper_stop_idle(void) {
+    pthread_mutex_lock(&helper_mu);
+    int was_up = helper_pid > 0;
+    helper_stop_locked();
+    helper_failed = 0;
+    pthread_mutex_unlock(&helper_mu);
+    if (was_up) say("lamp helper stopped for parked standby");
+}
+static int helper_read_line(int fd, int timeout_ms, char *buf, size_t bsz) {
+    int n = 0;
     long long deadline = now_ms() + timeout_ms;
-    while (n < (int)sizeof buf - 1) {
+    while (n < (int)bsz - 1) {
         long long rem = deadline - now_ms();
         if (rem <= 0) return 0;
         fd_set rfds; FD_ZERO(&rfds); FD_SET(fd, &rfds);
@@ -589,27 +801,40 @@ static int helper_wait_line(int fd, int timeout_ms, const char *want) {
         if (select(fd + 1, &rfds, NULL, NULL, &tv) <= 0) return 0;
         ssize_t r = read(fd, buf + n, 1);
         if (r <= 0) return 0;
-        if (buf[n] == '\n') { buf[n] = 0; return !want || strstr(buf, want) != NULL; }
+        if (buf[n] == '\n') { buf[n] = 0; return 1; }
         n++;
     }
     return 0;
 }
-static int helper_start(void) {
-    if (helper_pid > 0 && helper_in >= 0) return 1;
-    if (helper_failed || C.dry) return 0;
-    if (access("/system/bin/app_process", X_OK) != 0) { helper_failed = 1; return 0; }
-    char apk[320] = "/data/hmgapi/mods/light-vibes/app/LightVibes.apk";
-    char exe[256]; ssize_t elen = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (elen > 0) {
-        exe[elen] = 0;
-        char *sl = strrchr(exe, '/');
-        if (sl) { *sl = 0; snprintf(apk, sizeof apk, "%s/app/LightVibes.apk", exe); }
+static int helper_wait_line(int fd, int timeout_ms, const char *want) {
+    char buf[192];
+    if (!helper_read_line(fd, timeout_ms, buf, sizeof buf)) return 0;
+    return !want || strstr(buf, want) != NULL;
+}
+static int helper_start_locked(void) {
+    if (helper_pid > 0 && helper_in >= 0) {
+        int st;
+        if (waitpid(helper_pid, &st, WNOHANG) == 0) return 1;
+        helper_pid = 0;
+        close(helper_in); helper_in = -1;
+        if (helper_out >= 0) { close(helper_out); helper_out = -1; }
     }
-    if (access(apk, R_OK) != 0) snprintf(apk, sizeof apk, "/data/hmgapi/mods/light-vibes/app/LightVibes.apk");
-    if (access(apk, R_OK) != 0) { helper_failed = 1; return 0; }
-    mkdir("/data/hmgapi/logs", 0755);
-    mkdir("/data/hmgapi/logs/light-vibes", 0755);
-    mkdir("/data/hmgapi/logs/light-vibes/dalvik-cache", 0755);
+    if (helper_failed || C.dry) return 0;
+    char apk[320] = "/data/hmgapi/mods/light-vibes/app/LightVibes.apk";
+    if (!helper_cmd_override) {
+        if (access("/system/bin/app_process", X_OK) != 0) { helper_failed = 1; return 0; }
+        char exe[256]; ssize_t elen = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (elen > 0) {
+            exe[elen] = 0;
+            char *sl = strrchr(exe, '/');
+            if (sl) { *sl = 0; snprintf(apk, sizeof apk, "%s/app/LightVibes.apk", exe); }
+        }
+        if (access(apk, R_OK) != 0) snprintf(apk, sizeof apk, "/data/hmgapi/mods/light-vibes/app/LightVibes.apk");
+        if (access(apk, R_OK) != 0) { helper_failed = 1; return 0; }
+        mkdir("/data/hmgapi/logs", 0755);
+        mkdir("/data/hmgapi/logs/light-vibes", 0755);
+        mkdir("/data/hmgapi/logs/light-vibes/dalvik-cache", 0755);
+    }
     int in_p[2], out_p[2];
     if (pipe(in_p) != 0) return 0;
     if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return 0; }
@@ -621,10 +846,15 @@ static int helper_start(void) {
         dup2(out_p[1], 1);
         if (nul >= 0) { dup2(nul, 2); close(nul); }
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        if (helper_cmd_override) {
+            char *a[] = {(char *)helper_cmd_override, C.svc_name, (char *)HEV_SERVICE, NULL};
+            execve(a[0], a, environ);
+            _exit(127);
+        }
         setenv("CLASSPATH", apk, 1);
         setenv("ANDROID_DATA", "/data/hmgapi/logs/light-vibes", 1);
         unsetenv("LD_PRELOAD");
-        char *a[] = {"/system/bin/app_process", "/system/bin", "lightvibes.app.LampHelper", C.svc_name, NULL};
+        char *a[] = {"/system/bin/app_process", "/system/bin", "lightvibes.app.LampHelper", C.svc_name, (char *)HEV_SERVICE, NULL};
         execve(a[0], a, environ);
         _exit(127);
     }
@@ -646,15 +876,57 @@ static int helper_start(void) {
 }
 static int helper_send(const char *cmd, int wait_for_it) {
     reap();
-    if (!helper_start()) return 0;
+    pthread_mutex_lock(&helper_mu);
+    if (!helper_start_locked()) { pthread_mutex_unlock(&helper_mu); return 0; }
     size_t len = strlen(cmd);
     if (write(helper_in, cmd, len) != (ssize_t)len) {
-        helper_stop();
+        helper_stop_locked();
+        pthread_mutex_unlock(&helper_mu);
         return 0;
     }
     if (wait_for_it && !helper_wait_line(helper_out, 1000, "ok")) {
-        helper_stop();
+        helper_stop_locked();
+        pthread_mutex_unlock(&helper_mu);
         return 0;
+    }
+    pthread_mutex_unlock(&helper_mu);
+    return 1;
+}
+/* Batched HEV flag query through LampHelper ("hev f1 f2 ...\n" -> "hev v1 v2 ...\n").
+   Returns 1 if LampHelper answered (setting oks[i]=1 and vals[i] for valid flags, oks[i]=0 for 'x'),
+   or 0 if LampHelper is unavailable so callers fall back to service call. */
+static int helper_hev_batch(const int *flags, int n, long long *vals, int *oks) {
+    if (n <= 0 || n > 16 || C.dry) return 0;
+    char cmd[192], line[256];
+    int pos = snprintf(cmd, sizeof cmd, "hev");
+    for (int i = 0; i < n && pos < (int)sizeof cmd - 16; i++)
+        pos += snprintf(cmd + pos, sizeof cmd - (size_t)pos, " %d", flags[i]);
+    if (pos >= (int)sizeof cmd - 2) return 0;
+    cmd[pos++] = '\n'; cmd[pos] = 0;
+
+    pthread_mutex_lock(&helper_mu);
+    if (!helper_start_locked()) { pthread_mutex_unlock(&helper_mu); return 0; }
+    if (write(helper_in, cmd, (size_t)pos) != (ssize_t)pos ||
+        !helper_read_line(helper_out, 1000, line, sizeof line) ||
+        strncmp(line, "hev ", 4) != 0) {
+        helper_stop_locked();
+        pthread_mutex_unlock(&helper_mu);
+        return 0;
+    }
+    pthread_mutex_unlock(&helper_mu);
+
+    const char *p = line + 4;
+    for (int i = 0; i < n; i++) {
+        while (*p == ' ') p++;
+        if (!*p) { oks[i] = 0; vals[i] = 0; continue; }
+        if (*p == 'x' && (p[1] == ' ' || p[1] == 0)) {
+            oks[i] = 0; vals[i] = 0; p++;
+        } else {
+            char *end = NULL;
+            long long v = strtoll(p, &end, 10);
+            if (end == p) { oks[i] = 0; vals[i] = 0; while (*p && *p != ' ') p++; }
+            else { oks[i] = 1; vals[i] = v; p = end; }
+        }
     }
     return 1;
 }
@@ -823,14 +1095,32 @@ static int lamp_last_status_in(int all, int *out) {
     out[3] = last[6]; out[4] = last[8]; out[5] = last[7];
     return 1;
 }
-/* r g b brightness drive_mode dim, as the lamp reports them */
+/* r g b brightness drive_mode dim, as the lamp reports them.
+   MICOM normally logs SYS_SML_STATUS_M_RESP within ~15-25 ms of requestSMLStatus(): poll early at 25 ms first so music
+   takeover, LED tests and color captures finish ~10x faster, while still waiting up to read_wait_ms if MICOM is busy. */
 static int read_lamp(int *out) {
+    char before[24];
+    snprintf(before, sizeof before, "%s", lamp_stamp);
     if (!helper_send("req sync\n", 1)) {
         char *req[] = {C.service_bin, "call", C.svc_name, "76", NULL};
         spawn(req, -1, 1);
     }
-    usleep(read_wait_ms * 1000);
-    return lamp_last_status(out);
+    if (read_wait_ms < 80) {
+        usleep(read_wait_ms * 1000);
+        return lamp_last_status(out);
+    }
+    static const int steps[4] = {25, 65, 120, 190};
+    int waited = 0, got = 0;
+    for (int i = 0; i < 4 && waited < read_wait_ms; i++) {
+        int s = steps[i];
+        if (waited + s > read_wait_ms || i == 3) s = read_wait_ms - waited;
+        usleep(s * 1000);
+        waited += s;
+        snprintf(lamp_stamp, sizeof lamp_stamp, "%s", before);
+        got = lamp_last_status(out);
+        if (got && lamp_fresh) return 1;
+    }
+    return got;
 }
 static void snapshot_base(void) {
     if (C.dry) { base.valid = 0; return; }
@@ -838,17 +1128,21 @@ static void snapshot_base(void) {
     if (have && s[5]) {
         base_from(s);
         say("using the saved colour rgb %d %d %d, brightness raw %d: the lamp may still show one of ours", base.r, base.g, base.b, base.bright_raw);
-    } else if (read_lamp(lamp)) {
-        lamp[6] = lamp[5] >= 1 && lamp[5] <= 2 ? lamp[5] : -1;   /* the lamp reports dim in its 6th field */
-        base_from(lamp);
-        say("user settings read back: rgb %d %d %d, brightness raw %d, drive-mode colour %d", base.r, base.g, base.b, base.bright_raw, base.drive_mode);
-        saved_write(0);
-    } else if (have) {
-        base_from(s);
-        say("no status reply in logcat; using the saved colour rgb %d %d %d, brightness raw %d", base.r, base.g, base.b, base.bright_raw);
     } else {
-        base.valid = 0;
-        say("could not read the user's colour back (no status reply in logcat); will not restore");
+        int pre[6];
+        if (!lamp_stamp[0]) lamp_last_status(pre);   /* seed pre-existing boot timestamp so read_lamp awaits the fresh reply */
+        if (read_lamp(lamp)) {
+            lamp[6] = lamp[5] >= 1 && lamp[5] <= 2 ? lamp[5] : -1;   /* the lamp reports dim in its 6th field */
+            base_from(lamp);
+            say("user settings read back: rgb %d %d %d, brightness raw %d, drive-mode colour %d", base.r, base.g, base.b, base.bright_raw, base.drive_mode);
+            saved_write(0);
+        } else if (have) {
+            base_from(s);
+            say("no status reply in logcat; using the saved colour rgb %d %d %d, brightness raw %d", base.r, base.g, base.b, base.bright_raw);
+        } else {
+            base.valid = 0;
+            say("could not read the user's colour back (no status reply in logcat); will not restore");
+        }
     }
     if (base.valid && !strcmp(C.palette, "auto")) {
         if (palette_has_rgb(HYUNDAI_R, HYUNDAI_G, HYUNDAI_B, base.r, base.g, base.b) && strcmp(active_palette, "hyundai")) {
@@ -879,6 +1173,10 @@ static void check_start(void) {
     int moved_bright = last_raw >= 0 && last_raw != base.bright_raw;
     pid_t p = fork();
     if (p == 0) {
+        /* never share the parent's LampHelper pipes across fork(): use one-shot service call in this background child */
+        if (helper_in >= 0) { close(helper_in); helper_in = -1; }
+        if (helper_out >= 0) { close(helper_out); helper_out = -1; }
+        helper_pid = 0; helper_failed = 1;
         int l[6], code = 0;
         if (!read_lamp(l) || !lamp_fresh) _exit(CHECK_NO_REPLY);
         if (moved_colour && l[0] == base.r && l[1] == base.g && l[2] == base.b) code |= CHECK_COLOUR_STUCK;
@@ -1076,6 +1374,14 @@ static void music_dim(void) {
 }
 
 /* ---------- the loopback mixer switch ---------- */
+static int get_loopback(void) {
+    struct mixer *m = mixer_open(C.card);
+    if (!m) return -1;
+    struct mixer_ctl *c = mixer_get_ctl_by_name(m, C.loop_ctl);
+    int v = (c && mixer_ctl_get_type(c) == MIXER_CTL_TYPE_BOOL) ? mixer_ctl_get_value(c, 0) : -1;
+    mixer_close(m);
+    return v;
+}
 static int set_loopback(int on) {
     struct mixer *m = mixer_open(C.card);
     if (!m) { say("mixer card%d open failed", C.card); return -1; }
@@ -1100,7 +1406,7 @@ static int file_has(const char *path, const char *needle) {
     if (n <= 0) return 0;
     b[n] = 0; return strstr(b, needle) != NULL;
 }
-/* the rate if music can be playing, else 0: 48 kHz is CarPlay, 44.1 kHz Android's mixer (Sounds of Nature...).
+/* the rate if music can be playing, else 0: 48 kHz is CarPlay / Android Auto / EQ Engine, 44.1 kHz Android's mixer.
    Siri and calls use lower rates, and we let go for those. */
 static int music_rate(void) {
     char st[96], hw[96];
@@ -1113,8 +1419,43 @@ static int music_rate(void) {
 /* ---------- FFT, real-time BPM & transient analysis ---------- */
 #define NWIN 1024                /* right-aligned 21.3 ms Hann window zero-padded into 2048-pt FFT: halves spectral lag */
 #define BPM_HIST 640             /* ~6.8-7.4 s multi-band onset history for comb autocorrelation */
+
+static int fft_ready = 0, syn_table_rate = 0;
+static unsigned short fft_rev[NFFT];
+static float fft_wr[NFFT], fft_wi[NFFT];
+static double syn_pink[NFFT / 2], syn_oct[NFFT / 2];
+
+static void ensure_dsp_tables(void) {
+    if (!fft_ready) {
+        fft_rev[0] = 0;
+        for (int i = 1, j = 0; i < NFFT; i++) {
+            int bit = NFFT >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            fft_rev[i] = (unsigned short)j;
+        }
+        for (int len = 2; len <= NFFT; len <<= 1) {
+            int half = len >> 1;
+            for (int j = 0; j < half; j++) {
+                double ang = -2.0 * M_PI * j / len;
+                fft_wr[half + j] = (float)cos(ang);
+                fft_wi[half + j] = (float)sin(ang);
+            }
+        }
+        fft_ready = 1;
+    }
+    if (syn_table_rate != rate && rate > 0) {
+        for (int k = 1; k < NFFT / 2; k++) {
+            double fk = k * BIN_HZ;
+            syn_pink[k] = pow(fk / 250.0, 0.75);
+            syn_oct[k] = log2(fk / 55.0);
+        }
+        syn_table_rate = rate;
+    }
+}
+
 typedef struct {
-    float ring[NFFT]; int filled;
+    float ring[NFFT]; int filled, zero_frames;
     float win[NWIN], re[NFFT], im[NFFT];
     double bp_hp_x1, bp_hp_y1;   /* causal time-domain beat bandpass: zero window lag on drum transients */
     double bp_lp1, bp_lp2;
@@ -1148,6 +1489,7 @@ static int tune_rem_sec(void);
 
 static void ana_init(Ana *a) {
     memset(a, 0, sizeof *a);
+    ensure_dsp_tables();
     for (int i = 0; i < NWIN; i++) a->win[i] = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * i / (NWIN - 1));
     a->sel_band = -1;
     a->last_band_sw = -100000;
@@ -1298,21 +1640,20 @@ static double eff_pulse_decay_frac(const Ana *a) {
 }
 
 static void fft(float *re, float *im) {
-    for (int i = 1, j = 0; i < NFFT; i++) {
-        int bit = NFFT >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
+    ensure_dsp_tables();
+    for (int i = 1; i < NFFT; i++) {
+        int j = fft_rev[i];
         if (i < j) { float t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
     }
     for (int len = 2; len <= NFFT; len <<= 1) {
-        double ang = -2 * M_PI / len; float wr0 = (float)cos(ang), wi0 = (float)sin(ang);
+        int half = len >> 1;
+        const float *twr = fft_wr + half, *twi = fft_wi + half;
         for (int i = 0; i < NFFT; i += len) {
-            float wr = 1, wi = 0;
-            for (int j = 0; j < len / 2; j++) {
-                int a = i + j, b = a + len / 2;
+            for (int j = 0; j < half; j++) {
+                int a = i + j, b = a + half;
+                float wr = twr[j], wi = twi[j];
                 float br = re[b] * wr - im[b] * wi, bi = re[b] * wi + im[b] * wr;
                 re[b] = re[a] - br; im[b] = im[a] - bi; re[a] += br; im[a] += bi;
-                float nw = wr * wr0 - wi * wi0; wi = wr * wi0 + wi * wr0; wr = nw;
             }
         }
     }
@@ -1329,31 +1670,62 @@ static double clamp01(double x) { return x < 0.0 ? 0.0 : x > 1.0 ? 1.0 : x; }
 
 static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
     Frame f; memset(&f, 0, sizeof f); f.band = a->sel_band;
-    /* slide the mono ring buffer and filter newest samples directly for zero-lag beat onset */
-    memmove(a->ring, a->ring + frames, sizeof(float) * (NFFT - frames));
-    double dt = 1.0 / rate;
-    double rc_hp = 1.0 / (2.0 * M_PI * C.beat_low_hz);
-    double a_hp = rc_hp / (rc_hp + dt);
-    double wc_lp = 2.0 * M_PI * (C.beat_high_hz / 0.6436) * dt;
-    double a_lp = wc_lp / (1.0 + wc_lp);
-    double et = 0, eb_sum = 0;
-    for (int i = 0; i < frames; i++) {
-        float x = (buf[i * CH] + buf[i * CH + 1]) / 65536.0f;
-        a->ring[NFFT - frames + i] = x;
-        et += (double)x * x;
-        double hp = a_hp * (a->bp_hp_y1 + (double)x - a->bp_hp_x1);
-        a->bp_hp_x1 = x; a->bp_hp_y1 = hp;
-        a->bp_lp1 += a_lp * (hp - a->bp_lp1);
-        a->bp_lp2 += a_lp * (a->bp_lp1 - a->bp_lp2);
-        eb_sum += a->bp_lp2 * a->bp_lp2;
+    ensure_dsp_tables();
+
+    /* Fast-path sustained digital-zero streams (e.g. EQ Engine 48 kHz silent keeper or paused CarPlay/Android Auto):
+       once the 1024-sample FFT window and causal bandpass states have drained to zero, skip the 2048-pt FFT and per-bin
+       math completely while advancing all envelopes, silence timers and BPM decay identically in O(1). */
+    int blk_nonzero = 0;
+    for (int i = 0; i < frames * CH; i++) {
+        if (buf[i] != 0) { blk_nonzero = 1; break; }
     }
-    if (a->filled < NFFT) a->filled += frames;
-    double rms = sqrt(et / frames);
-    f.db = rms > 1e-9 ? 20 * log10(rms) : -120;
-    memset(a->re, 0, sizeof(float) * (NFFT - NWIN));
-    for (int i = 0; i < NWIN; i++) a->re[NFFT - NWIN + i] = a->ring[NFFT - NWIN + i] * a->win[i];
-    memset(a->im, 0, sizeof a->im);
-    fft(a->re, a->im);
+    int silent_fast = 0;
+    if (!blk_nonzero) {
+        if (a->zero_frames < NFFT * 4) a->zero_frames += frames;
+        if (a->zero_frames >= NWIN + frames &&
+            fabs(a->bp_hp_x1) < 1e-12 && fabs(a->bp_hp_y1) < 1e-12 &&
+            fabs(a->bp_lp1) < 1e-12 && fabs(a->bp_lp2) < 1e-12) {
+            silent_fast = 1;
+        }
+    } else {
+        a->zero_frames = 0;
+    }
+
+    double et = 0, eb_sum = 0, rms = 0;
+    if (silent_fast) {
+        if (a->zero_frames <= NFFT + frames) {
+            memmove(a->ring, a->ring + frames, sizeof(float) * (NFFT - frames));
+            memset(a->ring + NFFT - frames, 0, sizeof(float) * frames);
+        }
+        a->bp_hp_x1 = a->bp_hp_y1 = a->bp_lp1 = a->bp_lp2 = 0.0;
+        if (a->filled < NFFT) a->filled += frames;
+        f.db = -120;
+    } else {
+        /* slide the mono ring buffer and filter newest samples directly for zero-lag beat onset */
+        memmove(a->ring, a->ring + frames, sizeof(float) * (NFFT - frames));
+        double dt = 1.0 / rate;
+        double rc_hp = 1.0 / (2.0 * M_PI * C.beat_low_hz);
+        double a_hp = rc_hp / (rc_hp + dt);
+        double wc_lp = 2.0 * M_PI * (C.beat_high_hz / 0.6436) * dt;
+        double a_lp = wc_lp / (1.0 + wc_lp);
+        for (int i = 0; i < frames; i++) {
+            float x = (buf[i * CH] + buf[i * CH + 1]) / 65536.0f;
+            a->ring[NFFT - frames + i] = x;
+            et += (double)x * x;
+            double hp = a_hp * (a->bp_hp_y1 + (double)x - a->bp_hp_x1);
+            a->bp_hp_x1 = x; a->bp_hp_y1 = hp;
+            a->bp_lp1 += a_lp * (hp - a->bp_lp1);
+            a->bp_lp2 += a_lp * (a->bp_lp1 - a->bp_lp2);
+            eb_sum += a->bp_lp2 * a->bp_lp2;
+        }
+        if (a->filled < NFFT) a->filled += frames;
+        rms = sqrt(et / frames);
+        f.db = rms > 1e-9 ? 20 * log10(rms) : -120;
+        memset(a->re, 0, sizeof(float) * (NFFT - NWIN));
+        for (int i = 0; i < NWIN; i++) a->re[NFFT - NWIN + i] = a->ring[NFFT - NWIN + i] * a->win[i];
+        memset(a->im, 0, sizeof a->im);
+        fft(a->re, a->im);
+    }
 
     /* beat: zero-lag beat-band energy + onset flux vs spike-clamped running baseline + refractory tail rejection */
     double eb = eb_sum / frames;
@@ -1365,7 +1737,11 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
     a->beat_prev = eb;
 
     /* 3-band Hann-windowed log-spectral onset flux (kick 40-160, snare/body 160-900, snap/hat 900-6500) + ~20 ms pulse smooth */
-    double bpm_es[3] = { band_energy(a->re, a->im, 40, 160), band_energy(a->re, a->im, 160, 900), band_energy(a->re, a->im, 900, 6500) };
+    double bpm_es[3] = {
+        silent_fast ? 0.0 : band_energy(a->re, a->im, 40, 160),
+        silent_fast ? 0.0 : band_energy(a->re, a->im, 160, 900),
+        silent_fast ? 0.0 : band_energy(a->re, a->im, 900, 6500)
+    };
     static const double bpm_wts[3] = { 0.42, 0.33, 0.25 }, bpm_floors[3] = { 1e-7, 1e-8, 1e-9 };
     double raw_on = 0;
     for (int k = 0; k < 3; k++) {
@@ -1386,7 +1762,7 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
         if (++a->bpm_tick >= 24 && a->flux_filled >= 260) { a->bpm_tick = 0; ana_update_bpm(a); }
     } else {
         a->quiet_ms += BLOCK_MS;
-        if (a->quiet_ms >= 450.0) {   /* CarPlay track-skip gap: start the next song with a clean tempo slate */
+        if (a->quiet_ms >= 450.0) {   /* CarPlay / AA track-skip gap: start the next song with a clean tempo slate */
             a->flux_pos = 0; a->flux_filled = 0; a->bpm_tick = 0;
             a->flux_mean = 0; a->flux_lp = 0; a->bpm = 0; a->bpm_conf = 0;
         } else {
@@ -1438,7 +1814,7 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
     a->beat_slow += alpha_slow * (eb_capped - a->beat_slow);
 
     /* duet midrange/vocal presence (250-4200 Hz) */
-    double e_mid = band_energy(a->re, a->im, 250, 4200);
+    double e_mid = silent_fast ? 0.0 : band_energy(a->re, a->im, 250, 4200);
     a->mid_env += (BLOCK_MS / (BLOCK_MS + 180.0)) * (e_mid - a->mid_env);
     if (f.db > C.silence_db) {
         if (a->mid_ref <= 0) a->mid_ref = e_mid > 1e-11 ? e_mid : 1e-11;
@@ -1446,17 +1822,18 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
     }
     f.mid_norm = clamp01(0.45 + 0.32 * log2((a->mid_env + 1e-12) / (a->mid_ref + 1e-12)));
 
-    /* synesthesia continuous log-frequency spectral centroid (55..8000 Hz, pink-tilt compensated) */
+    /* synesthesia continuous log-frequency spectral centroid (55..8000 Hz, pink-tilt compensated via precomputed tables) */
     {
-        int k_lo = (int)ceil(55.0 / BIN_HZ), k_hi = (int)floor(8000.0 / BIN_HZ);
-        if (k_lo < 1) k_lo = 1;
-        if (k_hi > NFFT / 2 - 1) k_hi = NFFT / 2 - 1;
         double w_sum = 0, oct_sum = 0;
-        for (int k = k_lo; k <= k_hi; k++) {
-            double fk = k * BIN_HZ;
-            double ek = ((double)a->re[k] * a->re[k] + (double)a->im[k] * a->im[k]) * pow(fk / 250.0, 0.75);
-            w_sum += ek;
-            oct_sum += ek * log2(fk / 55.0);
+        if (!silent_fast) {
+            int k_lo = (int)ceil(55.0 / BIN_HZ), k_hi = (int)floor(8000.0 / BIN_HZ);
+            if (k_lo < 1) k_lo = 1;
+            if (k_hi > NFFT / 2 - 1) k_hi = NFFT / 2 - 1;
+            for (int k = k_lo; k <= k_hi; k++) {
+                double ek = ((double)a->re[k] * a->re[k] + (double)a->im[k] * a->im[k]) * syn_pink[k];
+                w_sum += ek;
+                oct_sum += ek * syn_oct[k];
+            }
         }
         if (f.db > C.silence_db && w_sum > 1e-9) {
             double oct = oct_sum / w_sum;
@@ -1471,7 +1848,7 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
 
     /* ember snare/clap/treble spark transients (250-8000 Hz) so fire dances between kick drums */
     {
-        double e_spark = e_mid + 1.8 * band_energy(a->re, a->im, 2200, 8000);
+        double e_spark = silent_fast ? 0.0 : (e_mid + 1.8 * band_energy(a->re, a->im, 2200, 8000));
         double sp_flux = e_spark > a->spark_prev ? e_spark - a->spark_prev : 0.0;
         a->spark_prev = e_spark;
         double sp_acc = 0.30 * e_spark + 1.15 * sp_flux;
@@ -1491,7 +1868,7 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
     if (t < 1500) alpha_ref = alpha_ref * 4 > 0.4 ? 0.4 : alpha_ref * 4;
     double mean_ref = 0;
     for (int i = 0; i < C.nbands; i++) {
-        double e = band_energy(a->re, a->im, C.bands[i].lo, C.bands[i].hi) * C.bands[i].gain;
+        double e = silent_fast ? 0.0 : (band_energy(a->re, a->im, C.bands[i].lo, C.bands[i].hi) * C.bands[i].gain);
         a->band_e[i] += alpha_b * (e - a->band_e[i]);
         if (f.db > C.silence_db) {
             if (a->band_ref[i] <= 0) a->band_ref[i] = e > 1e-12 ? e : 1e-12;
@@ -1883,28 +2260,92 @@ static int parse_speed_reply(const char *b, double *kmh) {
     *kmh = v;
     return 1;
 }
-/* one question on HMG-API's vehicle socket (@hmgapi-vehicle; it serves one line per connection) */
-static int read_speed(double *kmh) {
+/* Query HMG-API's vehicle service (@hmgapi-vehicle, or a filesystem AF_UNIX path in host tests).
+   Hub.java writes one "<name> <val>\n" line per requested reading and closes the socket. */
+static int vehicle_query(const char *cmd, int expected_lines, char *out, size_t out_sz) {
+    if (!vehicle_sock_name || !vehicle_sock_name[0] || !out || out_sz < 2) return 0;
     struct sockaddr_un sa; memset(&sa, 0, sizeof sa); sa.sun_family = AF_UNIX;
-    const char *name = "hmgapi-vehicle"; size_t len = strlen(name);
-    memcpy(sa.sun_path + 1, name, len);
-    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + len);
+    socklen_t alen;
+    size_t slen = strlen(vehicle_sock_name);
+    if (vehicle_sock_name[0] == '/') {
+        if (slen >= sizeof sa.sun_path) return 0;
+        memcpy(sa.sun_path, vehicle_sock_name, slen + 1);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + slen + 1);
+    } else {
+        if (slen >= sizeof sa.sun_path - 1) return 0;
+        memcpy(sa.sun_path + 1, vehicle_sock_name, slen);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + slen);
+    }
     int s = socket(AF_UNIX, SOCK_STREAM, 0); if (s < 0) return 0;
     struct timeval tv = {1, 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    char b[128]; int n = 0, ok = 0;
-    if (!connect(s, (struct sockaddr *)&sa, alen) && send(s, "read speed\n", 11, MSG_NOSIGNAL) == 11) {
+    size_t clen = strlen(cmd);
+    int n = 0, lines = 0;
+    out[0] = 0;
+    if (!connect(s, (struct sockaddr *)&sa, alen) && send(s, cmd, clen, MSG_NOSIGNAL) == (ssize_t)clen) {
         int k;
-        while (n < (int)sizeof b - 1 && (k = recv(s, b + n, sizeof b - 1 - n, 0)) > 0) {
-            n += k; b[n] = 0;
-            if (strchr(b, '\n')) break;
+        while (n < (int)out_sz - 1 && (k = recv(s, out + n, out_sz - 1 - (size_t)n, 0)) > 0) {
+            for (int i = 0; i < k; i++) if (out[n + i] == '\n') lines++;
+            n += k;
+            if (expected_lines > 0 && lines >= expected_lines) break;
         }
-        b[n] = 0;
-        ok = n > 0 && parse_speed_reply(b, kmh);
+        out[n] = 0;
     }
     close(s);
-    return ok;
+    return n > 0;
+}
+/* one question on HMG-API's vehicle socket (@hmgapi-vehicle; it serves one line per connection) */
+static int read_speed(double *kmh) {
+    char b[128];
+    return vehicle_query("read speed\n", 1, b, sizeof b) && parse_speed_reply(b, kmh);
+}
+
+/* Cabin power & parked standby state from @hmgapi-vehicle, polled once per second:
+   - cabin_power_on: 1 when power is "on", "system_ready", "-" (unknown), or socket unreachable;
+     0 in "logic_on", "adm", "delay_mode", "preparing_off", or "off" (gates 4 Hz HEV polling).
+   - cabin_dormant: 1 in Dark Standby / power-down ("delay_mode", "preparing_off", "off") or once
+     parked after ignition-off (!cabin_power_on && parked == 1), while staying 0 in "logic_on"/"adm"
+     with parked == 0 so music keeps working until the driver opens the door. */
+static volatile int cabin_power_on = 1, cabin_dormant = 0;
+static long long last_cabin_poll_ms = 0;
+static void poll_cabin_state(void) {
+    long long t = now_ms();
+    if (last_cabin_poll_ms && t - last_cabin_poll_ms < 1000 && t >= last_cabin_poll_ms) return;
+    last_cabin_poll_ms = t;
+    if (C.dry) { cabin_power_on = 1; cabin_dormant = 0; return; }
+    char b[160], pw[32] = "";
+    int have_pw = 0, pk = -1;
+    if (!vehicle_query("read power parked\n", 2, b, sizeof b)) {
+        cabin_power_on = 1;
+        cabin_dormant = 0;
+        return;
+    }
+    const char *line = b;
+    while (*line) {
+        if (!strncmp(line, "power ", 6)) {
+            if (sscanf(line + 6, "%31s", pw) == 1) have_pw = 1;
+        } else if (!strncmp(line, "parked ", 7)) {
+            if (line[7] == '0') pk = 0;
+            else if (line[7] == '1') pk = 1;
+        }
+        const char *nl = strchr(line, '\n');
+        if (!nl) break;
+        line = nl + 1;
+    }
+    if (!have_pw) { cabin_power_on = 1; cabin_dormant = 0; return; }
+    int p_on = 1;
+    if (!strcmp(pw, "logic_on") || !strcmp(pw, "adm") ||
+        !strcmp(pw, "delay_mode") || !strcmp(pw, "preparing_off") || !strcmp(pw, "off")) {
+        p_on = 0;
+    }
+    int dorm = (!strcmp(pw, "delay_mode") || !strcmp(pw, "preparing_off") || !strcmp(pw, "off") ||
+                (!p_on && pk == 1)) ? 1 : 0;
+    cabin_power_on = p_on;
+    cabin_dormant = dorm;
+}
+static int ambient_blocked(void) {
+    return !C.dry && block_light_path && block_light_path[0] && access(block_light_path, F_OK) == 0;
 }
 /* the wheel colour for a speed: walks the short way round the factory wheel from the low colour to the high
    one, because the lamp only takes table colours. Pale colours are left out of the walk unless the user picked
@@ -2666,11 +3107,16 @@ static int diag_poll(void) {
        5.1 km on 2026-11-07 (Current Drive 5.9 mi at 2.9 mi/kWh, less the first 2.4 mi at 3.0: 1.23 kWh, against
        484 Wh motor + 219 Wh climate here). One drive only: check it on more. Power stays unscaled: it's the motors'
        own power (-56 to +91 kW on a town drive, which looked right on the road). Raw samples go to energy.log. */
-#define HEV_SERVICE "com.hkmc.micom.hev"
 #define GAUGE_POLL_MS 1000
 #define GAUGE_LOST_MS 15000
 #define TRIP_MIN_TENTHS 5            /* 0.5 km (0.3 mi) before the trip average means anything */
 static int hev_status(int flag, long long *out) {
+    long long val = 0; int ok = 0;
+    if (helper_hev_batch(&flag, 1, &val, &ok)) {
+        if (!ok) return 0;
+        *out = val;
+        return 1;
+    }
     char f[16], v[200]; snprintf(f, sizeof f, "%d", flag);
     char *a[] = {C.service_bin, "call", HEV_SERVICE, "3", "i32", f, NULL};
     first_line_of(a, v, sizeof v);
@@ -2795,15 +3241,33 @@ static void units_publish(void) {
 /* one sample: the motor values 4 times a second for power; READY, odometer and climate (full) once a second.
    Called by the thread, and straight from the tests. */
 static void energy_sample(int full) {
-    static const int flags[4] = {71, 72, 89, 90};
-    long long raw[4], odo = -1, clim_w = -1, rdy = -1, t = now_ms();
-    int ok = 1;
-    if (full && (!hev_status(44, &rdy) || (rdy != 0 && rdy != 1))) rdy = -1;
-    for (int i = 0; i < 4 && ok; i++) ok = hev_status(flags[i], &raw[i]);
-    if (full && !hev_status(31, &odo)) odo = -1;
-    if (full && (!hev_status(66, &clim_w) || clim_w < 0 || clim_w > 20000)) clim_w = -1;
-    long long tu;
-    if (full && hev_status(12, &tu) && (tu == 1 || tu == 2) && car_mi != (tu == 2)) { car_mi = tu == 2; units_publish(); }
+    static const int batch_flags[8] = {71, 72, 89, 90, 44, 31, 66, 12};
+    long long bvals[8] = {0}, raw[4], odo = -1, clim_w = -1, rdy = -1, tu = -1, t = now_ms();
+    int boks[8] = {0}, ok = 1;
+    if (helper_hev_batch(batch_flags, full ? 8 : 4, bvals, boks)) {
+        for (int i = 0; i < 4; i++) {
+            raw[i] = bvals[i];
+            if (!boks[i]) ok = 0;
+        }
+        if (full) {
+            if (boks[4] && (bvals[4] == 0 || bvals[4] == 1)) rdy = bvals[4];
+            if (boks[5]) odo = bvals[5];
+            if (boks[6] && bvals[6] >= 0 && bvals[6] <= 20000) clim_w = bvals[6];
+            if (boks[7] && (bvals[7] == 1 || bvals[7] == 2) && car_mi != (bvals[7] == 2)) {
+                car_mi = (bvals[7] == 2);
+                units_publish();
+            }
+        }
+    } else {
+        if (full && (!hev_status(44, &rdy) || (rdy != 0 && rdy != 1))) rdy = -1;
+        for (int i = 0; i < 4 && ok; i++) ok = hev_status(batch_flags[i], &raw[i]);
+        if (full && !hev_status(31, &odo)) odo = -1;
+        if (full && (!hev_status(66, &clim_w) || clim_w < 0 || clim_w > 20000)) clim_w = -1;
+        if (full && hev_status(12, &tu) && (tu == 1 || tu == 2) && car_mi != (tu == 2)) {
+            car_mi = tu == 2;
+            units_publish();
+        }
+    }
     pthread_mutex_lock(&en_mu);
     int changed = 0, new_trip = 0;
     /* the car switched on (READY) again without the head unit restarting: the cluster's Current Drive starts again, so do we */
@@ -2938,7 +3402,11 @@ static void history_stop(void) { pthread_mutex_lock(&hist_mu); history_flush(); 
 static void *energy_thread(void *arg) {
     (void)arg;
     long long last_hist = 0;
-    for (int n = 0; ; n++) {
+    for (int n = 0; !stop_flag; n++) {
+        if (!cabin_power_on || cabin_dormant) {
+            usleep(500 * 1000);
+            continue;
+        }
         long long t0 = now_ms();
         energy_sample(n % (1000 / ENERGY_TICK_MS) == 0);
         if (t0 - last_hist >= HISTORY_EVERY_MS) { last_hist = t0; history_tick(); }
@@ -2998,8 +3466,15 @@ static int read_trip_eff(double *v, int want_km) {
     return *v > 0 && *v < 30;
 }
 static int read_avg_eff(double *v, int want_km) {
-    long long unit, tenths;
-    if (!hev_status(1, &unit) || !hev_status(2, &tenths) || tenths <= 0 || tenths >= 1000) return 0;   /* 1023 / 255: no value */
+    static const int af[2] = {1, 2};
+    long long av[2] = {0}, unit = 0, tenths = 0; int ao[2] = {0};
+    if (helper_hev_batch(af, 2, av, ao)) {
+        if (!ao[0] || !ao[1]) return 0;
+        unit = av[0]; tenths = av[1];
+    } else if (!hev_status(1, &unit) || !hev_status(2, &tenths)) {
+        return 0;
+    }
+    if (tenths <= 0 || tenths >= 1000) return 0;   /* 1023 / 255: no value */
     *v = eff_convert(unit, tenths, want_km);
     return 1;
 }
@@ -3285,19 +3760,37 @@ int main(int argc, char **argv) {
         if (argc >= 6) light_bright_raw(atoi(argv[5]) + 1, 1);
         return 0;
     }
+    if (argc >= 2 && !strcmp(argv[1], "--vault-save")) {
+        const char *af = argc >= 3 ? argv[2] : "/data/data/lightvibes.app/files";
+        if (argc >= 4) vault_dir = argv[3];
+        vault_save_files(af);
+        return 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--vault-restore")) {
+        const char *af = argc >= 3 ? argv[2] : "/data/data/lightvibes.app/files";
+        if (argc >= 4) vault_dir = argv[3];
+        vault_restore_files(af);
+        return 0;
+    }
     if (argc >= 3 && !strcmp(argv[1], "--analyze")) {
         load_config(argc >= 4 ? argv[3] : "/nonexistent");
         if (!C.debug) C.debug = 2;
         return analyze_file(argv[2]);
     }
-    if (argc < 2 || argv[1][0] == '-') { fprintf(stderr, "usage: lightvibesd <state-dir> [fallback-dir] | --status | --log [lines] [filter] | --stop-all | --off | --testcall R G B [level] | --analyze file.wav|file.raw [dir]\n"); return 2; }
+    if (argc < 2 || argv[1][0] == '-') { fprintf(stderr, "usage: lightvibesd <state-dir> [fallback-dir] | --status | --log [lines] [filter] | --stop-all | --off | --testcall R G B [level] | --analyze file.wav|file.raw [dir] | --vault-save [files-dir] | --vault-restore [files-dir]\n"); return 2; }
 
     settings_dir = argv[1];
     if (argc >= 3) fallback_dir = argv[2];
+    char app_files[360];
+    app_files_from_settings(settings_dir, app_files, sizeof app_files);
+    int restored_vault_at_boot = app_files[0] ? vault_restore_files(app_files) : 0;
     diag_set_dir(settings_dir);
     load_config(active_dir());
     log_open();
     say("lightvibesd %s starting", VERSION);
+    if (restored_vault_at_boot) say("restored presets and settings from persistent vault (%s)", vault_dir);
+    long long vault_stamp = app_tree_stamp(app_files);
+    if (vault_stamp > 0) vault_save_files(app_files);
     show_config();
 
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_sig;
@@ -3309,12 +3802,12 @@ int main(int argc, char **argv) {
     meter_listen();
     startup_restore();
     if (C.enabled) original_record(); else original_restore();
-    int was_enabled = C.enabled;
+    int was_enabled = C.enabled, was_dormant = 0, was_blocked = 0;
 
     short *buf = malloc(sizeof(short) * PERIOD * CH);
     int lights_active = 0;
     long long stamp = config_stamp();
-    long long last_cfg = 0;
+    long long last_cfg = 0, last_vault_chk = 0;
     int tapped = 0;
     GaugeDrv gd; memset(&gd, 0, sizeof gd);
     char gd_mode[32] = "";
@@ -3323,6 +3816,17 @@ int main(int argc, char **argv) {
     while (!stop_flag) {
         meter_accept();
         reap();
+        long long now_outer = now_ms();
+        if (app_files[0] && now_outer - last_vault_chk >= 2000) {
+            last_vault_chk = now_outer;
+            if (vault_restore_files(app_files)) {
+                say("restored presets and settings after app reinstall");
+                vault_stamp = app_tree_stamp(app_files);
+            } else {
+                long long vs = app_tree_stamp(app_files);
+                if (vs > 0 && vs != vault_stamp && vault_save_files(app_files)) vault_stamp = vs;
+            }
+        }
         if (diag_poll()) {
             if (lights_active) { restore_base(); lights_active = 0; base.valid = 0; }
             diag_dispatch();
@@ -3337,6 +3841,23 @@ int main(int argc, char **argv) {
             was_enabled = C.enabled;
             if (C.enabled) original_record(); else original_restore();
         }
+        poll_cabin_state();
+        if (cabin_dormant) {
+            if (lights_active) { restore_base(); lights_active = 0; base.valid = 0; }
+            if (tapped) { set_loopback(0); tapped = 0; }
+            history_stop();
+            helper_stop_idle();
+            if (!was_dormant) { was_dormant = 1; say("car entered parked standby — releasing audio and lamp helper"); }
+            usleep(1000 * 1000); continue;
+        }
+        if (was_dormant) { was_dormant = 0; say("car woke from parked standby"); }
+        if (ambient_blocked()) {
+            if (lights_active) { restore_base(); lights_active = 0; base.valid = 0; }
+            if (tapped) { set_loopback(0); tapped = 0; }
+            if (!was_blocked) { was_blocked = 1; say("mod ambient light control is blocked in HMG-API settings — standing by"); }
+            usleep(500 * 1000); continue;
+        }
+        if (was_blocked) { was_blocked = 0; say("mod ambient light control unblocked in HMG-API settings"); }
         if (!C.enabled) {
             if (tapped) { set_loopback(0); tapped = 0; say("switched off in settings"); }
             usleep(500 * 1000); continue;
@@ -3397,6 +3918,13 @@ int main(int argc, char **argv) {
             if (t - last_cfg >= 150 || t < last_cfg) {   /* live settings: a colour picked mid-song shows at once */
                 last_cfg = t;
                 if (diag_poll()) break;
+                poll_cabin_state();
+                if (cabin_dormant || ambient_blocked()) break;
+                if (app_files[0] && now_ms() - last_vault_chk >= 2000) {
+                    last_vault_chk = now_ms();
+                    long long vs = app_tree_stamp(app_files);
+                    if (vs > 0 && vs != vault_stamp && vault_save_files(app_files)) vault_stamp = vs;
+                }
                 long long s2 = config_stamp();
                 if (s2 != stamp) {
                     stamp = s2; load_config(active_dir()); say("settings changed"); show_config();
@@ -3437,8 +3965,11 @@ int main(int argc, char **argv) {
             int nz = 0; for (int i = 0; i < PERIOD * CH; i++) if (buf[i]) { nz = 1; break; }
             if (!nz) {
                 if (++zero_blocks * BLOCK_MS >= 1000 && t - last_fix >= 5000) {   /* ~1 s of digital zeros */
-                    say("capture is all zeros while music plays — re-enabling loopback");
-                    set_loopback(1); last_fix = t; zero_blocks = 0;
+                    last_fix = t; zero_blocks = 0;
+                    if (get_loopback() == 0) {
+                        say("loopback switch was reset while music plays — re-enabling loopback");
+                        set_loopback(1);
+                    }
                 }
             } else zero_blocks = 0;
 
@@ -3509,7 +4040,7 @@ int main(int argc, char **argv) {
         pcm_close(pcm);
         /* outside debug too: "music played but nothing was sent" is the first thing a report needs to show */
         if (sess_peak > -199) say("session: loudest %.0f dB (silence below %d), %d colour and %d brightness commands", sess_peak, C.silence_db, totals.colours - sess_colours, totals.brights - sess_brights);
-        if (lights_active && (strcmp(C.mode, "nightdrive") || !C.enabled || stop_flag || diag_pending)) {
+        if (lights_active && (strcmp(C.mode, "nightdrive") || !C.enabled || stop_flag || diag_pending || cabin_dormant || ambient_blocked())) {
             restore_base(); lights_active = 0; base.valid = 0;
         } else if (lights_active) {
             gd.sent = -1; gd.bright[0] = 0;

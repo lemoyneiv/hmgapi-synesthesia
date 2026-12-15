@@ -1,11 +1,12 @@
 {
   "id": "light-vibes",
   "name": "Light Vibes",
-  "version": "0.7.0",
-  "hmgapi": ">=1.0.0",
+  "version": "0.8.0",
+  "hmgapi": ">=1.1.0",
   "authors": ["Kyle (dibble9012)", "lemoyneiv"],
   "license": "AGPL-3.0",
-  "description": "Makes the ambient lighting follow the music from CarPlay and the head unit's Android audio: colour and brightness react to beats and frequency bands. No microphone, and nothing in CarPlay is changed. AM/FM radio and SiriusXM are not supported. Pick presets and colours in the Light Vibes app, or have the colour follow your speed instead. Supports Kia EV6, Kia Niro EV (2023), Hyundai Ioniq 5, and Hyundai Ioniq 6 (US Gen5W).",
+  "repo": "https://github.com/lemoyneiv/light-vibes",
+  "description": "Makes the ambient lighting follow the music from CarPlay, Android Auto, Bluetooth, USB and head-unit audio: colour and brightness react to beats and frequency bands. No microphone, and nothing in CarPlay or Android Auto is changed. AM/FM radio and SiriusXM are not supported. Pick presets and colours in the Light Vibes app, or have the colour follow your speed, motor power or efficiency instead. Supports Kia EV6, Kia Niro EV (2023), Hyundai Ioniq 5, and Hyundai Ioniq 6 (Gen5W).",
   "live": true,
   "apps": [
     { "package": "lightvibes.app", "apk": "app/LightVibes.apk" }
@@ -13,7 +14,7 @@
   "services": [
     { "name": "lights", "script": "lights.sh", "user": "root", "restart": true, "start": "android" }
   ],
-  "vehicle": { "read": ["speed"] },
+  "vehicle": { "read": ["speed", "power", "parked"] },
   "provides": {
     "launcher": [
       {
