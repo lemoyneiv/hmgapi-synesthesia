@@ -113,7 +113,7 @@ public class MainActivity extends Activity {
     private LinearLayout presetList, presetActions, editorTop, editor;
     private MeterView meter;
     private volatile Thread meterThread;
-    private volatile LocalSocket meterSocket;
+    private volatile int meterReconnectEpoch;
     private boolean resumed;
     private final Handler handler = new Handler();
 
@@ -2416,8 +2416,8 @@ public class MainActivity extends Activity {
         card.addView(hv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(graphDp)));
         editor.addView(card);
         history = hv;
-        // a fresh connection: lightvibesd sends the rows it hasn't written to the file yet, then each new one
-        stopMeterThread();
+        // ask meterReader to reconnect on its own thread so lightvibesd sends buffered history_hello rows
+        meterReconnectEpoch++;
         syncMeter();
     }
 
@@ -2582,27 +2582,18 @@ public class MainActivity extends Activity {
                 intOf(cfg.get("switch_margin"), 15), intOf(cfg.get("sensitivity"), 150), intOf(cfg.get("loudness_range_db"), 6));
     }
 
-    private void stopMeterThread() {
-        meterThread = null;
-        LocalSocket old = meterSocket;
-        meterSocket = null;
-        if (old != null) {
-            try { old.close(); } catch (IOException ignored) { }
-        }
-    }
-
-    /** The meter reads from lightvibesd while the Tuning page, a Driving gauge, or Night Drive's live Now badge is on screen. */
+    /** Keep one persistent meter reader while the activity is resumed; never call LocalSocket.close() cross-thread
+     *  (Android 4.4 LocalSocketImpl has an unsynchronized FileDescriptor null race in jniGetFDFromFileDescriptor). */
     private void syncMeter() {
         handler.removeCallbacks(tunePoll);
-        String m = mode();
-        if (resumed && (tab == TAB_TUNING || Gauge.of(m) != null || "nightdrive".equals(m))) {
+        if (resumed) {
             if (meterThread == null) {
                 meterThread = new Thread(meterReader, "meter");
                 meterThread.start();
             }
-            if (tab == TAB_TUNING && Gauge.of(m) == null) handler.postDelayed(tunePoll, 800);
+            if (tab == TAB_TUNING && Gauge.of(mode()) == null) handler.postDelayed(tunePoll, 800);
         } else {
-            stopMeterThread();
+            meterThread = null;
         }
     }
 
@@ -2618,36 +2609,41 @@ public class MainActivity extends Activity {
         @Override public void run() {
             Thread me = Thread.currentThread();
             while (meterThread == me) {
+                int epoch = meterReconnectEpoch;
+                boolean immediateReconnect = false;
                 LocalSocket s = new LocalSocket();
-                meterSocket = s;
                 try {
                     s.connect(new LocalSocketAddress("light-vibes.meter"));
-                    s.setSoTimeout(1500);
+                    s.setSoTimeout(300);
                     BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
                     while (meterThread == me) {
+                        if (meterReconnectEpoch != epoch) {
+                            immediateReconnect = true;
+                            break;
+                        }
                         final String l;
                         try {
                             l = r.readLine();
                         } catch (java.net.SocketTimeoutException timeout) {
-                            continue;   // music paused: keep the socket open and recheck meterThread == me
+                            continue;   // music paused: keep socket open and recheck meterThread / epoch
                         }
                         if (l == null) break;
                         handler.post(new Runnable() {     // not meter.post: it never runs while the meter isn't on screen
                             @Override public void run() {
+                                if (!resumed) return;
                                 if (l.startsWith("hist")) historyLine(l);
                                 else if (l.startsWith("speed ") || l.startsWith("power ") || l.startsWith("eff ")) showGauge(l);
                                 else if (l.startsWith("cap ")) applyTuneStatus(l.substring(4));
-                                else meter.update(l);
+                                else if (meter != null) meter.update(l);
                             }
                         });
                     }
                 } catch (IOException e) {
                     // service is restarting or not up yet: try again
                 } finally {
-                    if (meterSocket == s) meterSocket = null;
                     try { s.close(); } catch (IOException ignored) { }
                 }
-                if (meterThread == me) {
+                if (meterThread == me && !immediateReconnect) {
                     try { Thread.sleep(500); } catch (InterruptedException e) { return; }
                 }
             }

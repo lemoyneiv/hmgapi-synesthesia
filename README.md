@@ -21,9 +21,9 @@ ADB over USB has to be off, or the port can't read the drive.
 
 ### With the HMG-API app
 
-1. Download `light-vibes-v0.8.0-hmgapi-usb.zip`.
+1. Download `light-vibes-v0.8.1-hmgapi-usb.zip`.
 2. Unzip it onto the top level of a FAT32 flash drive, so the drive has
-   `HMGAPI/updates/light-vibes-v0.8.0.zip`.
+   `HMGAPI/updates/light-vibes-v0.8.1.zip`.
 3. Plug the drive into the car and install the mod from the updates page in the HMG-API app.
 4. Tap **Apply changes** in the app, then **Restart unit**. The Light Vibes tile appears on the
    home screen after the restart.
@@ -32,7 +32,7 @@ To remove the mod, use the HMG-API app.
 
 ### With NEMESIS
 
-1. Download `light-vibes-v0.8.0-nemesis-usb.zip`.
+1. Download `light-vibes-v0.8.1-nemesis-usb.zip`.
 2. Unzip it onto the top level of a FAT32 or exFAT flash drive, so the drive has `NEMESIS.data`
    and the `packages` folder at its top level. Keep only one NEMESIS package on the drive.
 3. Once Android is up, plug the drive into the car and confirm the install of "Light Vibes".
@@ -212,8 +212,8 @@ package. tinyalsa is cloned into `third_party/` at a pinned commit.
 HMGAPI_DIR=../HMG-API ./build.sh
 ```
 
-This writes the two release files to `dist/`, along with `light-vibes-v0.8.0.hmgapi.zip`, the signed
-mod inside them, and `light-vibes-v0.8.0-nemesis-package.zip`, the file to upload to the NEMESIS
+This writes the two release files to `dist/`, along with `light-vibes-v0.8.1.hmgapi.zip`, the signed
+mod inside them, and `light-vibes-v0.8.1-nemesis-package.zip`, the file to upload to the NEMESIS
 Package Store. It signs the mod with `~/.hmgapi/author.key` (or a `.p12` key via `HMGAPI_KEY`) and the app with
 `~/.hmgapi/light-vibes-app.keystore`, which it makes on the first build. Updates must be signed with
 the same keys as the first install.

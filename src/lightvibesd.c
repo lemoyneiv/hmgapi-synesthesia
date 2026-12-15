@@ -56,7 +56,8 @@
 #include <pthread.h>
 #include <tinyalsa/asoundlib.h>
 
-#define VERSION "0.8.0"
+#define VERSION "0.8.1"
+#define BOOT_SETTLE_SEC 35
 #define MAX_RATE 48000
 static int rate = MAX_RATE;   /* the capture side only runs at the rate playback is using */
 #define SOURCE_START_MS 2000  /* Android-mixer audio must last this long: it also carries short system sounds */
@@ -99,6 +100,7 @@ static const char *hmgapi_json_path = "/data/hmgapi/settings/hmgapi.json";
 static const char *block_light_path = "/data/hmgapi/settings/allow/block_ambient_light";
 static const char *vault_dir = "/data/hmgapi/persist/light-vibes";
 static const char *vehicle_sock_name = "hmgapi-vehicle";
+static const char *uptime_path = "/proc/uptime";
 
 /* ---------- config ---------- */
 static const char *log_path = "/data/hmgapi/logs/light-vibes/lightvibesd.log";
@@ -749,6 +751,8 @@ static void check_finished(int status);
 static pthread_mutex_t helper_mu = PTHREAD_MUTEX_INITIALIZER;
 static pid_t helper_pid = 0;
 static int helper_in = -1, helper_out = -1, helper_failed = 0;
+static int helper_start_timeout_ms = 6000;
+static long long helper_retry_after = 0;
 static const char *helper_cmd_override = NULL;   /* host tests: mock helper script */
 
 static void reap_helper_locked(pid_t p) {
@@ -787,6 +791,7 @@ static void helper_stop_idle(void) {
     int was_up = helper_pid > 0;
     helper_stop_locked();
     helper_failed = 0;
+    helper_retry_after = 0;
     pthread_mutex_unlock(&helper_mu);
     if (was_up) say("lamp helper stopped for parked standby");
 }
@@ -820,6 +825,7 @@ static int helper_start_locked(void) {
         if (helper_out >= 0) { close(helper_out); helper_out = -1; }
     }
     if (helper_failed || C.dry) return 0;
+    if (helper_retry_after > 0 && now_ms() < helper_retry_after) return 0;
     char apk[320] = "/data/hmgapi/mods/light-vibes/app/LightVibes.apk";
     if (!helper_cmd_override) {
         if (access("/system/bin/app_process", X_OK) != 0) { helper_failed = 1; return 0; }
@@ -861,13 +867,14 @@ static int helper_start_locked(void) {
     close(in_p[0]); close(out_p[1]);
     fcntl(in_p[1], F_SETFD, FD_CLOEXEC);
     fcntl(out_p[0], F_SETFD, FD_CLOEXEC);
-    if (!helper_wait_line(out_p[0], 2500, "ready")) {
+    if (!helper_wait_line(out_p[0], helper_start_timeout_ms, "ready")) {
         kill(p, SIGKILL); waitpid(p, NULL, 0);
         close(in_p[1]); close(out_p[0]);
-        helper_failed = 1;
-        say("lamp helper did not start — using service call fallback");
+        helper_retry_after = now_ms() + 15000;
+        say("lamp helper timed out starting — retrying in 15s (using service call meanwhile)");
         return 0;
     }
+    helper_retry_after = 0;
     int fl = fcntl(in_p[1], F_GETFL);
     if (fl >= 0) fcntl(in_p[1], F_SETFL, fl | O_NONBLOCK);
     helper_pid = p; helper_in = in_p[1]; helper_out = out_p[0];
@@ -1109,18 +1116,13 @@ static int read_lamp(int *out) {
         usleep(read_wait_ms * 1000);
         return lamp_last_status(out);
     }
-    static const int steps[4] = {25, 65, 120, 190};
-    int waited = 0, got = 0;
-    for (int i = 0; i < 4 && waited < read_wait_ms; i++) {
-        int s = steps[i];
-        if (waited + s > read_wait_ms || i == 3) s = read_wait_ms - waited;
-        usleep(s * 1000);
-        waited += s;
-        snprintf(lamp_stamp, sizeof lamp_stamp, "%s", before);
-        got = lamp_last_status(out);
-        if (got && lamp_fresh) return 1;
-    }
-    return got;
+    int first = 45;
+    usleep(first * 1000);
+    int got = lamp_last_status(out);
+    if (got && lamp_fresh) return 1;
+    usleep((read_wait_ms - first) * 1000);
+    snprintf(lamp_stamp, sizeof lamp_stamp, "%s", before);
+    return lamp_last_status(out);
 }
 static void snapshot_base(void) {
     if (C.dry) { base.valid = 0; return; }
@@ -3715,6 +3717,15 @@ static int analyze_file(const char *path) {
     rate = prev_rate;
     return 0;
 }
+static int boot_uptime_sec(void) {
+    if (!uptime_path || !uptime_path[0]) return BOOT_SETTLE_SEC;
+    FILE *f = fopen(uptime_path, "r");
+    if (!f) return BOOT_SETTLE_SEC;
+    double up = BOOT_SETTLE_SEC;
+    if (fscanf(f, "%lf", &up) != 1 || up < 0) up = BOOT_SETTLE_SEC;
+    fclose(f);
+    return (int)up;
+}
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3800,6 +3811,18 @@ int main(int argc, char **argv) {
     stop_other_instances();
     if (stop_flag) { say("stopped while standing by"); return 0; }
     meter_listen();
+    {
+        int up = boot_uptime_sec();
+        if (up < BOOT_SETTLE_SEC) {
+            say("cold boot settle: waiting %ds for audio and projection startup before starting helper/capture", BOOT_SETTLE_SEC - up);
+            while (!stop_flag && boot_uptime_sec() < BOOT_SETTLE_SEC) {
+                meter_accept();
+                if (diag_poll()) break;
+                usleep(500 * 1000);
+            }
+            if (stop_flag) { say("stopped during boot settle"); return 0; }
+        }
+    }
     startup_restore();
     if (C.enabled) original_record(); else original_restore();
     int was_enabled = C.enabled, was_dormant = 0, was_blocked = 0;

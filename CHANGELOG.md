@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1
+
+- **Fixed Android 4.4 UI crash on rapid preset/tab clicks (`MainActivity`):** kept a single persistent meter socket reader while the app is resumed and made `LocalSocket` strictly thread-local (using an epoch signal for `HistoryView` replay instead of cross-thread `LocalSocket.close()`, eliminating Android 4.4's `jniGetFDFromFileDescriptor` native `SIGSEGV`).
+- **Eliminated cold-boot audio contention (`lightvibesd` & `lights.sh`):** added a 35-second cold-boot uptime settle window before spawning `LampHelper`, reading `logcat`, polling HEV telemetry, or opening ALSA `pcmC0D2c` loopback; cached a `.apk-0.8.1` verification stamp so normal boots skip `dumpsys package`; halved worst-case `read_lamp()` `logcat` spawns; and replaced permanent `helper_failed` latching on startup timeout with a 6 s timeout + 15 s retry cooldown.
+
 ## 0.8.0
 
 ### Zero-fork Binder telemetry & parked standby

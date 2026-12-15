@@ -1208,6 +1208,43 @@ int main(void) {
             fz = ana_block(&az, pcm_buf, PERIOD, 361 * 1000LL * PERIOD / rate);
             assert(az.zero_frames == 0 && fz.db > -80.0);
         }
+        {   /* 9e. v0.8.1 cold-boot uptime settle parsing & transient LampHelper timeout recovery */
+            char ufile[200], slow_h[200], fast_h[200], saved_svc[sizeof C.service_bin];
+            snprintf(ufile, sizeof ufile, "%s/uptime", lamp_dir);
+            const char *prev_up = uptime_path;
+            uptime_path = ufile;
+            write_file(ufile, "12.40 38.10\n");
+            assert(boot_uptime_sec() == 12 && boot_uptime_sec() < BOOT_SETTLE_SEC);
+            write_file(ufile, "47.85 150.00\n");
+            assert(boot_uptime_sec() == 47 && boot_uptime_sec() >= BOOT_SETTLE_SEC);
+            uptime_path = prev_up;
+
+            snprintf(slow_h, sizeof slow_h, "%s/slow_helper.sh", lamp_dir);
+            snprintf(fast_h, sizeof fast_h, "%s/mock_helper.sh", lamp_dir);
+            snprintf(saved_svc, sizeof saved_svc, "%s", C.service_bin);
+            snprintf(C.service_bin, sizeof C.service_bin, "/nonexistent/service");
+            write_file(slow_h, "#!/bin/sh\nsleep 1\necho ready\n");
+            chmod(slow_h, 0755);
+
+            helper_stop();
+            helper_failed = 0; helper_retry_after = 0;
+            int prev_to = helper_start_timeout_ms;
+            helper_start_timeout_ms = 25;
+            helper_cmd_override = slow_h;
+            long long hv = 0;
+            assert(!hev_status(72, &hv));
+            assert(helper_failed == 0 && helper_retry_after > now_ms());   /* transient timeout sets cooldown, not permanent failure */
+            helper_retry_after = 0;
+            helper_start_timeout_ms = 2000;
+            helper_cmd_override = fast_h;
+            assert(hev_status(72, &hv) && hv == 180 && helper_pid > 0);
+
+            helper_stop();
+            helper_start_timeout_ms = prev_to;
+            helper_cmd_override = NULL;
+            helper_failed = 0; helper_retry_after = 0;
+            snprintf(C.service_bin, sizeof C.service_bin, "%s", saved_svc);
+        }
     }
 
     char rm[120]; snprintf(rm, sizeof rm, "rm -rf %s", lamp_dir); assert(!system(rm));

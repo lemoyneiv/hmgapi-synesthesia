@@ -5,7 +5,7 @@
 MOD=${ROOT:-}/data/hmgapi/mods/light-vibes
 say() { echo "Light Vibes: $1"; }
 [ "$(getprop sys.boot_completed)" = 1 ] || { say "Android isn't up yet: try again in a minute"; exit 1; }
-if ! dumpsys package lightvibes.app 2>/dev/null | grep -q "versionName=0.8.0"; then
+if ! dumpsys package lightvibes.app 2>/dev/null | grep -q "versionName=0.8.1"; then
     A=$MOD/app/LightVibes.apk
     [ -f "$A" ] || { say "the app isn't on this unit: install Light Vibes again"; exit 1; }
     [ -x "$MOD/lightvibesd" ] && "$MOD/lightvibesd" --vault-save >/dev/null 2>&1
@@ -30,7 +30,10 @@ if ! dumpsys package lightvibes.app 2>/dev/null | grep -q "versionName=0.8.0"; t
     esac
     rm -f "$PUB"
     case "$r" in
-        *Success*) say "installed the app" ;;
+        *Success*)
+            echo 0.8.1 > "$MOD/.apk-0.8.1" 2>/dev/null
+            say "installed the app"
+            ;;
         *) say "the app didn't install: $r"; exit 1 ;;
     esac
 fi
