@@ -22,6 +22,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -627,11 +628,33 @@ public class MainActivity extends Activity {
 
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(4), 0, dp(2), dp(4));
-        TextView title = text("Synesthesia", 18.5f, TEXT);
+        head.setPadding(dp(2), 0, dp(2), dp(4));
+
+        LinearLayout logoHeader = new LinearLayout(this);
+        logoHeader.setOrientation(LinearLayout.HORIZONTAL);
+        logoHeader.setGravity(Gravity.CENTER_VERTICAL);
+        logoHeader.setPadding(dp(2), dp(2), dp(4), dp(2));
+
+        ImageView logoIcon = new ImageView(this);
+        logoIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int logoRes = getResources().getIdentifier("ic_app", "drawable", getPackageName());
+        if (logoRes != 0) logoIcon.setImageResource(logoRes);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        iconLp.rightMargin = dp(5);
+        logoHeader.addView(logoIcon, iconLp);
+
+        final TextView title = text("Synesthesia", 16.5f, ACCENT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setSingleLine(true);
-        head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        logoHeader.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        logoHeader.setClickable(true);
+        logoHeader.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                ScreenshotHelper.capture(MainActivity.this, title, null);
+            }
+        });
+        head.addView(logoHeader, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         masterSwitch = new Widgets.M3Switch(this, !"0".equals(readFirstLine(new File(settingsDir, "enabled"))),
                 new Widgets.Toggle() {
@@ -640,7 +663,7 @@ public class MainActivity extends Activity {
                     }
                 });
         LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        swLp.rightMargin = dp(6);
+        swLp.rightMargin = dp(4);
         head.addView(masterSwitch, swLp);
 
         View newBtn = iconCircleButton(Widgets.Icon.PLUS, PRIMARY_CONT, ON_PRIMARY_CONT, 0, new View.OnClickListener() {

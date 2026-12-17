@@ -1,7 +1,7 @@
 {
   "id": "synesthesia",
   "name": "Synesthesia",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "hmgapi": ">=1.1.0",
   "authors": ["lemoyneiv", "Kyle (dibble9012)"],
   "license": "AGPL-3.0",
@@ -12,8 +12,10 @@
     { "package": "dev.lemoyne.synesthesia", "apk": "app/Synesthesia.apk" }
   ],
   "services": [
-    { "name": "lights", "script": "lights.sh", "user": "root", "restart": true, "start": "android" }
+    { "name": "lights", "script": "lights.sh", "user": "root", "restart": true, "start": "android" },
+    { "name": "screenshot", "script": "screenshot.sh", "user": "root", "start": "manual", "restart": false }
   ],
+  "usb": ["SynesthesiaScreenshots"],
   "vehicle": { "read": ["speed", "power", "parked"] },
   "provides": {
     "launcher": [
