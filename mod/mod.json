@@ -1,15 +1,15 @@
 {
-  "id": "light-vibes",
-  "name": "Light Vibes",
-  "version": "0.8.1",
+  "id": "synesthesia",
+  "name": "Synesthesia",
+  "version": "0.9.0",
   "hmgapi": ">=1.1.0",
-  "authors": ["Kyle (dibble9012)", "lemoyneiv"],
+  "authors": ["lemoyneiv", "Kyle (dibble9012)"],
   "license": "AGPL-3.0",
-  "repo": "https://github.com/lemoyneiv/light-vibes",
-  "description": "Makes the ambient lighting follow the music from CarPlay, Android Auto, Bluetooth, USB and head-unit audio: colour and brightness react to beats and frequency bands. No microphone, and nothing in CarPlay or Android Auto is changed. AM/FM radio and SiriusXM are not supported. Pick presets and colours in the Light Vibes app, or have the colour follow your speed, motor power or efficiency instead. Supports Kia EV6, Kia Niro EV (2023), Hyundai Ioniq 5, and Hyundai Ioniq 6 (Gen5W).",
+  "repo": "https://github.com/lemoyneiv/hmgapi-synesthesia",
+  "description": "Makes the cabin ambient lighting follow the music from CarPlay, Android Auto, Bluetooth, USB and head-unit audio: colour and brightness react to pitch, beats and frequency bands. No microphone, and nothing in CarPlay or Android Auto is changed. AM/FM radio and SiriusXM are not supported. Pick Prism or 12 other presets in the Synesthesia app, or have the colour follow your speed, motor power or efficiency instead. Supports Hyundai Ioniq 5, Hyundai Ioniq 6, Kia EV6, and Kia Niro EV (2023) (Gen5W).",
   "live": true,
   "apps": [
-    { "package": "lightvibes.app", "apk": "app/LightVibes.apk" }
+    { "package": "dev.lemoyne.synesthesia", "apk": "app/Synesthesia.apk" }
   ],
   "services": [
     { "name": "lights", "script": "lights.sh", "user": "root", "restart": true, "start": "android" }
@@ -18,8 +18,8 @@
   "provides": {
     "launcher": [
       {
-        "title": "Light Vibes",
-        "package": "lightvibes.app",
+        "title": "Synesthesia",
+        "package": "dev.lemoyne.synesthesia",
         "class": ".MainActivity",
         "icon": "icons/tile.png",
         "icon_night": "icons/tile.png",

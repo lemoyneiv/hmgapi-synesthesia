@@ -1,6 +1,6 @@
-package lightvibes.app;
+package dev.lemoyne.synesthesia;
 
-import static lightvibes.app.Ui.*;
+import static dev.lemoyne.synesthesia.Ui.*;
 
 import android.app.Activity;
 import android.app.Dialog;
@@ -41,16 +41,16 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Settings for lightvibesd: pick a preset, change its colours, save your own.
+ * Settings for synesthesiad: pick a preset, change its colours, save your own.
  *
- * lightvibesd (root) watches files/settings/, one value per file, and applies changes within
+ * synesthesiad (root) watches files/settings/, one value per file, and applies changes within
  * half a second. Those files are the single source of truth for the current settings; "active"
  * only remembers which preset they came from. Saving over a built-in preset keeps a copy in
  * files/overrides/, which Reset removes; the shipped one in assets is never changed. Deleting a
  * built-in preset leaves a marker in files/hidden/, and restoring them removes the markers.
  */
 public class MainActivity extends Activity {
-    /* factory 64-colour custom wheels + Hyundai Ioniq 5 0x01xx stock mood colours (64..73), matching lightvibesd.c */
+    /* factory 64-colour custom wheels + Hyundai Ioniq 5 0x01xx stock mood colours (64..73), matching synesthesiad.c */
     private static final int[] KIA_R = {16,16,16,33,47,64,82,100,120,136,155,169,183,193,204,213,221,228,235,239,246,250,254,255,255,255,255,255,255,255,255,255,255,255,254,255,246,233,220,202,166,168,149,132,117,104,93,81,71,62,53,44,37,30,25,20,16,16,16,16,16,16,16,16};
     private static final int[] KIA_G = {67,46,32,28,28,28,28,28,28,29,33,35,35,33,31,27,23,19,14,10,6,4,1,50,68,80,105,120,143,166,195,205,218,232,243,255,255,255,255,252,226,243,235,229,223,221,222,225,231,238,245,250,250,250,250,250,244,230,210,187,163,138,111,89};
     private static final int[] KIA_B = {244,242,239,239,239,239,239,239,239,239,239,239,234,224,210,192,174,153,153,116,96,81,69,29,35,39,48,53,62,70,88,118,158,200,230,255,246,221,188,147,91,98,98,98,98,98,105,118,133,152,169,189,207,225,237,249,252,252,252,252,252,252,252,248};
@@ -85,7 +85,7 @@ public class MainActivity extends Activity {
         {176.0, 192.0, 209.0, 232.0, 256.0},
         {358.0, 38.0, 88.0, 209.0, 287.0}
     };
-    private static final int MAX_BANDS = 8;      // what fits on screen; lightvibesd takes up to 12
+    private static final int MAX_BANDS = 8;      // what fits on screen; synesthesiad takes up to 12
     private static final int MIN_SPLIT_HZ = 60;  // each half keeps at least one FFT bin (23.4 Hz each)
 
     private static boolean isBuiltIn(String name) {
@@ -217,7 +217,7 @@ public class MainActivity extends Activity {
             double h = wheelHue(i);
             double d = Math.abs(h - deg);
             if (d > 180.0) d = 360.0 - d;
-            // match lightvibesd.c's hue-sorted vivid_ring tie-breaking
+            // match synesthesiad.c's hue-sorted vivid_ring tie-breaking
             if (d < bestD - 1e-6 || (Math.abs(d - bestD) <= 1e-6 && h < wheelHue(best))) {
                 bestD = d;
                 best = i;
@@ -475,6 +475,7 @@ public class MainActivity extends Activity {
     private static String titleOf(String id) {
         String n = id.substring(2);
         if (id.startsWith("c:")) return n;
+        if (n.equals("synesthesia")) return "Prism";
         if (n.equals("pulse3")) return "Bold Flash";
         if (n.equals("nightdrive")) return "Night Drive";
         if (n.equals("drift")) return "Phase Drift";
@@ -516,7 +517,9 @@ public class MainActivity extends Activity {
                 line = line.trim();
                 int eq = line.indexOf('=');
                 if (line.startsWith("#") || eq <= 0) continue;
-                m.put(line.substring(0, eq), line.substring(eq + 1));
+                String k = line.substring(0, eq), v = line.substring(eq + 1);
+                if ("mode".equals(k) && "prism".equals(v)) v = "synesthesia";
+                m.put(k, v);
             }
         } catch (IOException e) {
             m.clear();
@@ -584,7 +587,7 @@ public class MainActivity extends Activity {
         }
         if (mode.equals("synesthesia")) {
             int sh = intOf(m.get("syn_shift"), 0);
-            return "Synesthesia · pitch-to-color" + (sh > 0 ? " (+" + sh + "°)" : "");
+            return "Prism · pitch-to-color" + (sh > 0 ? " (+" + sh + "°)" : "");
         }
         if (mode.equals("ember")) {
             int th = Math.max(0, Math.min(2, intOf(m.get("ember_theme"), 0)));
@@ -625,7 +628,7 @@ public class MainActivity extends Activity {
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(dp(4), 0, dp(2), dp(4));
-        TextView title = text("Light Vibes", 18.5f, TEXT);
+        TextView title = text("Synesthesia", 18.5f, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setSingleLine(true);
         head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -967,7 +970,7 @@ public class MainActivity extends Activity {
         LinearLayout foot = new LinearLayout(this);
         foot.setGravity(Gravity.CENTER_VERTICAL);
         foot.setPadding(0, dp(10), 0, 0);
-        TextView credit = text("Light Vibes v0.7.0 · Kyle (dibble9012) & lemoyneiv", 11.5f, MUTED);
+        TextView credit = text("Synesthesia v0.9.0 · lemoyneiv & Kyle (dibble9012)", 11.5f, MUTED);
         credit.setSingleLine(true);
         credit.setEllipsize(TextUtils.TruncateAt.END);
         foot.addView(credit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -1004,7 +1007,7 @@ public class MainActivity extends Activity {
     }
 
     private static String modeTitle(String m) {
-        if ("synesthesia".equals(m)) return "Synesthesia";
+        if ("synesthesia".equals(m) || "prism".equals(m)) return "Prism";
         if ("spectrum".equals(m)) return "Spectrum";
         if ("beat".equals(m)) return "Beat";
         if ("pulse".equals(m)) return "Pulse";
@@ -1198,7 +1201,7 @@ public class MainActivity extends Activity {
         musicCol.addView(mHead);
 
         String[][] musicModes = {
-            {"synesthesia", "Synesthesia", "Pitch-to-color spectrum glide"},
+            {"synesthesia", "Prism", "Pitch-to-color spectrum glide"},
             {"spectrum", "Spectrum", "Custom multi-band frequency colors"},
             {"drift", "Phase Drift", "Mood or rainbow shifts on N beats"},
             {"duet", "Duet", "Vocal melody bed + 180° beat flash"},
@@ -1421,9 +1424,9 @@ public class MainActivity extends Activity {
     private static final int[] DRIVE_MODE_STRIP = {kiaColour(54), kiaColour(0), kiaColour(22)};
     private static int kiaColour(int i) { return 0xFF000000 | (KIA_R[i] << 16) | (KIA_G[i] << 8) | KIA_B[i]; }
 
-    /** The car's own ambient colour, as lightvibesd last read it ("r g b drive_mode"); 0x01xx stock colours mask & 0xFF. */
+    /** The car's own ambient colour, as synesthesiad last read it ("r g b drive_mode"); 0x01xx stock colours mask & 0xFF. */
     private static int carColour() {
-        String v = readFirstLine(new File("/data/hmgapi/public/light-vibes/user_color"));
+        String v = readFirstLine(new File("/data/hmgapi/public/synesthesia/user_color"));
         if (v == null) return 0;
         String[] p = v.split(" ");
         if (p.length < 3) return 0;
@@ -2164,7 +2167,7 @@ public class MainActivity extends Activity {
     /**
      * Speed, Power and Efficiency: the colour follows one reading from the car, between a colour for a low value and one
      * for a high value (Power has a third, for zero). Values are stored as whole numbers: mph or km/h, kW, and tenths of
-     * mi/kWh or km/kWh. Speed and Efficiency are in the car's own units: lightvibesd reads them from the car.
+     * mi/kWh or km/kWh. Speed and Efficiency are in the car's own units: synesthesiad reads them from the car.
      */
     private static final class Gauge {
         static final Gauge SPEED = new Gauge("speed", "Speed", "speed", 0, 80, 44, 22, 0, 160, 5, 1, "speed_unit",
@@ -2211,7 +2214,7 @@ public class MainActivity extends Activity {
             return this == POWER ? new int[] {colLowDef, ZERO_DEF, colHighDef} : new int[] {colLowDef, colHighDef};
         }
 
-        /** The wheel colour for x (0 at the low value, 1 at the high), as lightvibesd picks it. */
+        /** The wheel colour for x (0 at the low value, 1 at the high), as synesthesiad picks it. */
         int colourAt(int[] colours, int low, int high, double x) {
             if (this != POWER) return wheelBetween(colours[0], colours[1], x);
             double v = low + (high - low) * x, zero = Math.max(low, Math.min(high, 0));
@@ -2220,9 +2223,9 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** The car's units, as lightvibesd last read them: "km" or "mi" (miles until it has). */
+    /** The car's units, as synesthesiad last read them: "km" or "mi" (miles until it has). */
     private static boolean carUnitsKm() {
-        return "km".equals(readFirstLine(new File("/data/hmgapi/public/light-vibes/units")));
+        return "km".equals(readFirstLine(new File("/data/hmgapi/public/synesthesia/units")));
     }
 
     private static int speedValue(Map<String, String> m, String key, int def) {
@@ -2233,7 +2236,7 @@ public class MainActivity extends Activity {
         return Math.min(WHEEL_R[i], Math.min(WHEEL_G[i], WHEEL_B[i])) > 150;
     }
 
-    /** The same walk round the wheel as wheel_walk() in lightvibesd.c; x is 0 at the low value, 1 at the high. */
+    /** The same walk round the wheel as wheel_walk() in synesthesiad.c; x is 0 at the low value, 1 at the high. */
     private static int wheelBetween(int a, int b, double x) {
         a = Math.max(0, Math.min(WHEEL_R.length - 1, a));
         b = Math.max(0, Math.min(WHEEL_R.length - 1, b));
@@ -2372,7 +2375,7 @@ public class MainActivity extends Activity {
 
     /**
      * The current drive, a line in the colour the light had, or would have had, with the colours and range set now.
-     * lightvibesd records it whatever mode is on; new rows arrive each second while the page is open.
+     * synesthesiad records it whatever mode is on; new rows arrive each second while the page is open.
      */
     private void addHistory(final Gauge g, int[] values, final boolean km) {
         LinearLayout card = m3Card(16, 12, 8);
@@ -2416,7 +2419,7 @@ public class MainActivity extends Activity {
         card.addView(hv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(graphDp)));
         editor.addView(card);
         history = hv;
-        // ask meterReader to reconnect on its own thread so lightvibesd sends buffered history_hello rows
+        // ask meterReader to reconnect on its own thread so synesthesiad sends buffered history_hello rows
         meterReconnectEpoch++;
         syncMeter();
     }
@@ -2545,7 +2548,7 @@ public class MainActivity extends Activity {
         editor.addView(card);
     }
 
-    /** "speed <in the shown unit> <i>", "power <kW> <i>" or "eff <in the shown unit> <i>" from lightvibesd. */
+    /** "speed <in the shown unit> <i>", "power <kW> <i>" or "eff <in the shown unit> <i>" from synesthesiad. */
     private void showGauge(String line) {
         if (speedNow == null) return;
         String[] p = line.split(" ");
@@ -2613,7 +2616,7 @@ public class MainActivity extends Activity {
                 boolean immediateReconnect = false;
                 LocalSocket s = new LocalSocket();
                 try {
-                    s.connect(new LocalSocketAddress("light-vibes.meter"));
+                    s.connect(new LocalSocketAddress("synesthesia.meter"));
                     s.setSoTimeout(300);
                     BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
                     while (meterThread == me) {
@@ -2768,7 +2771,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshTuneStatusFromDisk() {
-        File f = new File("/data/hmgapi/public/light-vibes/tune_status");
+        File f = new File("/data/hmgapi/public/synesthesia/tune_status");
         if (!f.exists()) return;
         String line = readFirstLine(f);
         if (line == null || line.isEmpty()) return;
@@ -3069,7 +3072,7 @@ public class MainActivity extends Activity {
         dlg.getWindow().setBackgroundDrawable(new ColorDrawable(0));
 
         LinearLayout card = m3DialogCard("New preset",
-                "Starts from Synesthesia — choose any mode, colors, or tuning once created.");
+                "Starts from Prism — choose any mode, colors, or tuning once created.");
         final EditText name = m3InputField(freeName());
         LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         inLp.topMargin = dp(12);

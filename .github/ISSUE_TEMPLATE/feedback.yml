@@ -6,7 +6,7 @@ body:
     id: idea
     attributes:
       label: Your idea
-      description: What would you like Light Vibes to do, or do differently?
+      description: What would you like Synesthesia to do, or do differently?
     validations:
       required: true
   - type: input
@@ -18,5 +18,5 @@ body:
     id: about
     attributes:
       label: App and head unit
-      description: Filled in by the code in the app. No code? Say which version of Light Vibes you have.
+      description: Filled in by the code in the app. No code? Say which version of Synesthesia you have.
       render: text

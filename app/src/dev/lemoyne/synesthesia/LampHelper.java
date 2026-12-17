@@ -1,4 +1,4 @@
-package lightvibes.app;
+package dev.lemoyne.synesthesia;
 
 import android.os.IBinder;
 import android.os.Parcel;
@@ -8,7 +8,7 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 
 /**
- * Persistent Binder helper started by lightvibesd via /system/bin/app_process.
+ * Persistent Binder helper started by synesthesiad via /system/bin/app_process.
  * Caches both com.hkmc.micom.system (ambient lamp RGB/config/status) and
  * com.hkmc.micom.hev (EV motor Wh, regen, odometer, climate & trip unit) IBinder
  * handles so lamp and telemetry transactions execute in under 0.3 ms without

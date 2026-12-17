@@ -1,4 +1,4 @@
-package lightvibes.app;
+package dev.lemoyne.synesthesia;
 
 import android.content.Context;
 import android.graphics.Canvas;

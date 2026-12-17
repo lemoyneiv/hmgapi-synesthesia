@@ -1,4 +1,4 @@
-package lightvibes.app;
+package dev.lemoyne.synesthesia;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -49,23 +49,23 @@ final class Report {
 
     private String[] verdict() {
         if (!r.containsKey("stage")) {
-            return new String[] {"no service", "The Light Vibes service didn't answer",
-                    "Nothing was tested. Check that Light Vibes is on in HMG-API, restart the head unit, and try again."};
+            return new String[] {"no service", "The Synesthesia service didn't answer",
+                    "Nothing was tested. Check that Synesthesia is on in HMG-API, restart the head unit, and try again."};
         }
         String restored = "1".equals(r.get("restored")) ? "" : "\n\nThe lamp didn't confirm your color came back. If it looks wrong, set it again in Settings > Vehicle > Lights > Ambient light.";
         if ("missing".equals(r.get("svc"))) {
             return new String[] {"no lamp service", "This head unit has no lamp service",
-                    "The service Light Vibes uses to control the light doesn't exist on this head unit, so it needs adding for your car." + restored};
+                    "The service Synesthesia uses to control the light doesn't exist on this head unit, so it needs adding for your car." + restored};
         }
         boolean c = "yes".equals(seenColour), b = "yes".equals(seenBright);
         if (c && b) {
-            return new String[] {"lamp ok", "The lights work with Light Vibes",
+            return new String[] {"lamp ok", "The lights work with Synesthesia",
                     audioNote() + restored};
         }
         StringBuilder d = new StringBuilder();
         String what = !c && !b ? "colour and brightness" : !c ? "colour" : "brightness";
         if ("0".equals(r.get("reply"))) {
-            d.append("The lamp never answered, so Light Vibes can't tell what it did. This car may control its light another way.");
+            d.append("The lamp never answered, so Synesthesia can't tell what it did. This car may control its light another way.");
         } else if (!c && all("c") || !b && all("b")) {
             d.append("The car reported the change, but you didn't see it. The light itself may be set differently, or this car may use another control.");
         } else {
@@ -79,15 +79,15 @@ final class Report {
     private String audioNote() {
         String peak = get("peak");
         if (peak.equals("none") || peak.equals("?")) {
-            return "The light responds, and no music has reached Light Vibes since the head unit started. Play music, then run this again if the lights don't follow it.";
+            return "The light responds, and no music has reached Synesthesia since the head unit started. Play music, then run this again if the lights don't follow it.";
         }
-        return "The light responds. The loudest music Light Vibes has heard is " + peak + " dB, and it treats anything under " + get("silence")
+        return "The light responds. The loudest music Synesthesia has heard is " + peak + " dB, and it treats anything under " + get("silence")
                 + " dB as silence. You can save the full diagnostic log to a USB drive below.";
     }
 
     String summary() {
         StringBuilder s = new StringBuilder();
-        s.append("LV ").append(get("v")).append(" HMG ").append(get("hmg")).append('\n');
+        s.append("SYN ").append(get("v")).append(" HMG ").append(get("hmg")).append('\n');
         s.append(get("product")).append('\n');
         s.append("saw colour ").append(seenColour == null ? "?" : seenColour).append(" brightness ").append(seenBright == null ? "?" : seenBright).append('\n');
         s.append("lamp svc ").append(get("svc")).append(" reply ").append(get("reply")).append(" c ").append(get("c")).append(" b ").append(get("b"))

@@ -1,6 +1,6 @@
-package lightvibes.app;
+package dev.lemoyne.synesthesia;
 
-import static lightvibes.app.Ui.*;
+import static dev.lemoyne.synesthesia.Ui.*;
 
 import android.content.Context;
 import android.graphics.Color;
@@ -28,7 +28,7 @@ import java.util.Map;
  * Material Design 3 LED Testing & Color Capture page (USB-only, zero external/GitHub links):
  * - Left card: 15-second RGB & brightness hardware check with on-screen verdict and direct USB log export.
  * - Right card: Instant "Capture current color" and hands-off 1 Hz "Auto-capture" (for stock themes & Drive Modes),
- *   saving directly to USB "Light Vibes reports/".
+ *   saving directly to USB "Synesthesia reports/".
  */
 final class ReportPage extends LinearLayout {
     private static final int START_TIMEOUT_MS = 12000, TEST_TIMEOUT_MS = 60000, SAVE_WAIT_MS = 8000;
@@ -84,7 +84,7 @@ final class ReportPage extends LinearLayout {
         TextView h = text("LED testing & color capture", 18.5f, TEXT);
         h.setTypeface(Typeface.DEFAULT_BOLD);
         titles.addView(h);
-        TextView sub = text("Test lamp control or capture stock & drive-mode colors directly to USB (\"Light Vibes reports/\")", 12f, MUTED);
+        TextView sub = text("Test lamp control or capture stock & drive-mode colors directly to USB (\"Synesthesia reports/\")", 12f, MUTED);
         sub.setSingleLine(true);
         sub.setEllipsize(TextUtils.TruncateAt.END);
         titles.addView(sub);
@@ -208,7 +208,7 @@ final class ReportPage extends LinearLayout {
 
         card.addView(btnRow);
 
-        capStatus = text("Ready · saves to USB \"Light Vibes reports/captured-colors.txt\"", 12f, ACCENT);
+        capStatus = text("Ready · saves to USB \"Synesthesia reports/captured-colors.txt\"", 12f, ACCENT);
         capStatus.setPadding(0, dp(8), 0, dp(6));
         card.addView(capStatus);
 
@@ -346,7 +346,7 @@ final class ReportPage extends LinearLayout {
         leftBody.addView(h);
 
         TextView t = text("Run while parked. Cycles Red, Green and Blue, then Low (1), High (10) and Mid (5) brightness, and restores your own ambient color and brightness.\n\n"
-                + "Afterward, you can save the full hardware & audio diagnostic log directly to a USB stick (\"Light Vibes reports/\").", 13f, MUTED);
+                + "Afterward, you can save the full hardware & audio diagnostic log directly to a USB stick (\"Synesthesia reports/\").", 13f, MUTED);
         t.setPadding(0, dp(6), 0, dp(14));
         leftBody.addView(t);
 
@@ -532,7 +532,7 @@ final class ReportPage extends LinearLayout {
     private void showUsb(String usb, String kept) {
         if (usbLine == null) return;
         if (usb != null && !usb.equals("none")) {
-            usbLine.setText("Saved to USB: Light Vibes reports/");
+            usbLine.setText("Saved to USB: Synesthesia reports/");
             usbLine.setTextColor(ACCENT);
         } else if ("1".equals(kept)) {
             usbLine.setText("No USB stick detected — plug in a USB drive and tap \"Save to USB\".");
@@ -662,7 +662,7 @@ final class ReportPage extends LinearLayout {
                 activeOp = MODE_NONE;
                 polling = false;
                 syncCaptureButtons();
-                capStatus.setText("Light Vibes service didn't answer — check HMG-API service status");
+                capStatus.setText("Synesthesia service didn't answer — check HMG-API service status");
                 capStatus.setTextColor(MUTED);
             }
             return;

@@ -1,6 +1,6 @@
 /* Host test for the parts of speed mode and the saved lamp colour that need no car. ./build.sh test runs it. */
 #define main daemon_main
-#include "../src/lightvibesd.c"
+#include "../src/synesthesiad.c"
 #undef main
 #include <assert.h>
 
@@ -537,9 +537,9 @@ int main(void) {
     assert(diag_poll() == 0);
     assert(!strcmp(result_value("stage", v2, sizeof v2), "saved"));
     assert(!strcmp(result_value("seen", v2, sizeof v2), "no/unknown"));
-    assert(strstr(result_value("usb", v2, sizeof v2), "Light Vibes reports/light-vibes-report-"));
+    assert(strstr(result_value("usb", v2, sizeof v2), "Synesthesia reports/synesthesia-report-"));
     char rp[200]; snprintf(rp, sizeof rp, "%s/report.txt", rep);
-    FILE *rf = fopen(rp, "r"); assert(rf); char l1[100]; assert(fgets(l1, sizeof l1, rf)); assert(!strncmp(l1, "Light Vibes report", 18)); fclose(rf);
+    FILE *rf = fopen(rp, "r"); assert(rf); char l1[100]; assert(fgets(l1, sizeof l1, rf)); assert(!strncmp(l1, "Synesthesia report", 18)); fclose(rf);
     /* no stick: an empty folder isn't one */
     usb_any_folder = 0;
     write_file(dpath, "save colour=yes bright=yes\n");
@@ -561,7 +561,7 @@ int main(void) {
         snprintf(stf, sizeof stf, "%s/state", lamp_dir);
         snprintf(logf, sizeof logf, "%s/log", lamp_dir);
         snprintf(nf, sizeof nf, "%s/n", lamp_dir);
-        snprintf(cap_usb, sizeof cap_usb, "%s/Light Vibes reports/captured-colors.txt", usb);
+        snprintf(cap_usb, sizeof cap_usb, "%s/Synesthesia reports/captured-colors.txt", usb);
 
         /* 1. Manual "Capture current" (snap) reads 0x01xx stock RGB + metadata and appends to USB captured-colors.txt */
         setenv("LAMP_MODE", "ok", 1);
@@ -576,7 +576,7 @@ int main(void) {
         assert(!strcmp(result_value("rgb", v3, sizeof v3), "382,471,277"));
         assert(!strcmp(result_value("hex", v3, sizeof v3), "0x017E,0x01D7,0x0115"));
         assert(!strcmp(result_value("bright", v3, sizeof v3), "6") && !strcmp(result_value("dim", v3, sizeof v3), "2") && !strcmp(result_value("dm", v3, sizeof v3), "1"));
-        assert(strstr(result_value("usb", v3, sizeof v3), "Light Vibes reports/captured-colors.txt"));
+        assert(strstr(result_value("usb", v3, sizeof v3), "Synesthesia reports/captured-colors.txt"));
 
         /* 2. Hands-off "Auto-capture" (watch) deduplicates steady polls, logs Drive Mode changes, and stops cleanly on "watch stop" */
         setenv("LAMP_MODE", "watch_seq", 1);
@@ -1091,7 +1091,10 @@ int main(void) {
             snprintf(p, sizeof p, "%s/glow", ahid); write_file(p, "1\n");
 
             const char *prev_vault = vault_dir, *prev_set = settings_dir;
+            const char *prev_lv = legacy_vault_dir, *prev_la = legacy_app_files;
             vault_dir = vdir;
+            legacy_vault_dir = "/nonexistent/lv-vault";
+            legacy_app_files = "/nonexistent/lv-app";
             settings_dir = aset;
 
             /* .writing lock prevents torn mid-preset config_stamp() updates */
@@ -1126,6 +1129,8 @@ int main(void) {
             snprintf(p, sizeof p, "%s/glow", ahid); assert(access(p, R_OK) == 0);
 
             vault_dir = prev_vault;
+            legacy_vault_dir = prev_lv;
+            legacy_app_files = prev_la;
             settings_dir = prev_set;
         }
         {   /* 9c. @hmgapi-vehicle cabin power/parked dormancy & block_ambient_light */
@@ -1244,6 +1249,57 @@ int main(void) {
             helper_cmd_override = NULL;
             helper_failed = 0; helper_retry_after = 0;
             snprintf(C.service_bin, sizeof C.service_bin, "%s", saved_svc);
+        }
+        {   /* 9f. v0.9.0 seamless migration from Light Vibes vault/app files & original_light into Synesthesia + mode=prism alias */
+            char lvv[200], synv[200], synpkg[200], synaf[200], synset[200], lvorig[200], synorig[200], p[260];
+            snprintf(lvv, sizeof lvv, "%s/legacy-lv-vault", lamp_dir);
+            snprintf(synv, sizeof synv, "%s/new-syn-vault", lamp_dir);
+            snprintf(synpkg, sizeof synpkg, "%s/synpkg", lamp_dir);
+            snprintf(synaf, sizeof synaf, "%s/files", synpkg);
+            snprintf(synset, sizeof synset, "%s/settings", synaf);
+            snprintf(lvorig, sizeof lvorig, "%s/lv_original_light", lamp_dir);
+            snprintf(synorig, sizeof synorig, "%s/syn_original_light", lamp_dir);
+
+            mkdir(lvv, 0700); mkdir(synpkg, 0755);
+            snprintf(p, sizeof p, "%s/settings", lvv); mkdir(p, 0700);
+            snprintf(p, sizeof p, "%s/presets", lvv); mkdir(p, 0700);
+            snprintf(p, sizeof p, "%s/overrides", lvv); mkdir(p, 0700);
+            snprintf(p, sizeof p, "%s/active", lvv); write_file(p, "b:synesthesia\n");
+            snprintf(p, sizeof p, "%s/settings/mode", lvv); write_file(p, "prism\n");
+            snprintf(p, sizeof p, "%s/settings/syn_shift", lvv); write_file(p, "135\n");
+            snprintf(p, sizeof p, "%s/presets/RoadTrip.conf", lvv); write_file(p, "mode=duet\n");
+            snprintf(p, sizeof p, "%s/overrides/synesthesia.conf", lvv); write_file(p, "syn_shift=135\n");
+
+            const char *pv = vault_dir, *plv = legacy_vault_dir, *pla = legacy_app_files, *ps = settings_dir;
+            const char *po = original_path, *plo = legacy_original_path;
+            vault_dir = synv;
+            legacy_vault_dir = lvv;
+            legacy_app_files = "/nonexistent/lv-app-files";
+            settings_dir = synset;
+
+            /* Even before Synesthesia.apk is installed by pm, active_dir() imports Light Vibes vault seamlessly */
+            const char *adir = active_dir();
+            assert(strstr(adir, "/new-syn-vault/settings") != NULL);
+            load_config(adir);
+            assert(!strcmp(C.mode, "synesthesia") && C.syn_shift == 135);   /* mode=prism normalized to synesthesia */
+
+            /* Once pm installs dev.lemoyne.synesthesia, vault_restore_files populates its files/ directory */
+            assert(vault_restore_files(synaf) == 1);
+            snprintf(p, sizeof p, "%s/presets/RoadTrip.conf", synaf); assert(access(p, R_OK) == 0);
+            snprintf(p, sizeof p, "%s/overrides/synesthesia.conf", synaf); assert(access(p, R_OK) == 0);
+
+            /* original_record() migrates pre-Light-Vibes factory ambient lamp state without sampling live beat colour */
+            int orig_in[7] = {382, 471, 277, 8, 1, 0, 1}, orig_out[7] = {0};
+            assert(light_file_write(lvorig, orig_in));
+            original_path = synorig;
+            legacy_original_path = lvorig;
+            C.dry = 0;
+            original_record();
+            assert(light_file_load(synorig, orig_out));
+            assert(orig_out[0] == 382 && orig_out[1] == 471 && orig_out[2] == 277 && orig_out[3] == 8 && orig_out[6] == 1);
+
+            vault_dir = pv; legacy_vault_dir = plv; legacy_app_files = pla; settings_dir = ps;
+            original_path = po; legacy_original_path = plo;
         }
     }
 

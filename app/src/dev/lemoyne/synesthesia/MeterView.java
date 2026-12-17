@@ -1,6 +1,6 @@
-package lightvibes.app;
+package dev.lemoyne.synesthesia;
 
-import static lightvibes.app.Ui.*;
+import static dev.lemoyne.synesthesia.Ui.*;
 
 import android.content.Context;
 import android.graphics.Canvas;
@@ -11,9 +11,9 @@ import android.os.SystemClock;
 import android.view.View;
 
 /**
- * What the analysis hears, the same numbers the presets were tuned from (lightvibesd's debug=2 meter):
+ * What the analysis hears, the same numbers the presets were tuned from (synesthesiad's debug=2 meter):
  * band levels with the switching margin, beat strength with its threshold, loudness within the
- * brightness range. Fed one line at a time from the service; see meter_stream() in lightvibesd.c.
+ * brightness range. Fed one line at a time from the service; see meter_stream() in synesthesiad.c.
  */
 final class MeterView extends View {
     /** threshold lines and the beat flash: white on the dark theme, the text colour on the light one */

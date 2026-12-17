@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0
+
+- **Rebranded standalone release as Synesthesia (`synesthesia` / `dev.lemoyne.synesthesia`):** moved to its own standalone HMG-API mod ID, daemon (`synesthesiad`), Android package (`dev.lemoyne.synesthesia`), and repository (`lemoyneiv/hmgapi-synesthesia`), eliminating author-key and NEMESIS Package Store collisions with upstream *Light Vibes* while preserving full AGPL-3.0 co-author credit to Kyle ([dibble9012](https://github.com/dibble9012)).
+- **Renamed default pitch-to-color preset & mode to Prism:** the built-in spectral-centroid wheel mode and default preset are now displayed as **Prism** in the app (while remaining 100% backward-compatible with `mode=synesthesia` and `mode=prism` in saved presets and overrides).
+- **Automatic migration from Light Vibes:** installing Synesthesia over an existing *Light Vibes* installation (via NEMESIS USB, HMG-API Updates, or Wireless ADB) automatically imports saved custom presets, built-in overrides, hidden markers, active preset/settings, and pre-mod factory ambient lamp state (`original_light`) into `/data/hmgapi/persist/synesthesia`, and cleanly retires the legacy `light-vibes` mod, daemon, and APK.
+
 ## 0.8.1
 
 - **Fixed Android 4.4 UI crash on rapid preset/tab clicks (`MainActivity`):** kept a single persistent meter socket reader while the app is resumed and made `LocalSocket` strictly thread-local (using an epoch signal for `HistoryView` replay instead of cross-thread `LocalSocket.close()`, eliminating Android 4.4's `jniGetFDFromFileDescriptor` native `SIGSEGV`).

@@ -13,7 +13,7 @@ author.key (+ optional .pub) and PKCS#12 (.p12) keys. Needs openssl.
 """
 import base64, hashlib, json, os, shutil, subprocess, sys, tempfile, zipfile
 
-# Light Vibes uses no firmware-specific bytecode hooks, so standalone NEMESIS USB sticks
+# Synesthesia uses no firmware-specific bytecode hooks, so standalone NEMESIS USB sticks
 # work across all Gen5W models/regions (including US Ioniq 5 where /system/onebin is "USA").
 TESTED_OS = "any"
 TESTED_MODELS = "any"
@@ -87,36 +87,64 @@ def tested_on(descriptor):
 
 
 def inject_preinstall_migration(preinstall_bytes, author_uuid):
-    """Preserve /data/data/lightvibes.app/files into /data/hmgapi/persist/light-vibes and
-    transparently migrate older upstream/legacy author-key installs before postinstall runs."""
+    """Preserve Synesthesia / legacy Light Vibes presets & settings into /data/hmgapi/persist/synesthesia
+    and cleanly retire any prior light-vibes installation or foreign-key package before postinstall runs."""
     hook = f"""
-# Preserve Light Vibes presets & settings across upgrades or author-key migrations
-AF="${{ROOT:-}}/data/data/lightvibes.app/files"
-VF="${{ROOT:-}}/data/hmgapi/persist/light-vibes"
+# Preserve Synesthesia (or migrate legacy Light Vibes) presets & settings into /data/hmgapi/persist/synesthesia
+VF="${{ROOT:-}}/data/hmgapi/persist/synesthesia"
+copy_vault_tree() {{
+    SRC="$1"
+    if [ -f "$SRC/active" ] || [ -d "$SRC/settings" ]; then
+        mkdir -p "$VF"
+        chmod 700 "$VF" 2>/dev/null
+        [ -f "$SRC/active" ] && cat "$SRC/active" > "$VF/active" 2>/dev/null
+        for sub in settings presets overrides hidden; do
+            if [ -d "$SRC/$sub" ]; then
+                mkdir -p "$VF/$sub"
+                for f in "$SRC/$sub"/*; do
+                    [ -f "$f" ] || continue
+                    fn=${{f##*/}}
+                    case "$fn" in .*) continue ;; esac
+                    cat "$f" > "$VF/$sub/$fn" 2>/dev/null
+                done
+            fi
+        done
+        return 0
+    fi
+    return 1
+}}
+AF="${{ROOT:-}}/data/data/dev.lemoyne.synesthesia/files"
 if [ -f "$AF/active" ] || [ -d "$AF/settings" ]; then
-    mkdir -p "$VF"
-    chmod 700 "$VF" 2>/dev/null
-    [ -f "$AF/active" ] && cat "$AF/active" > "$VF/active" 2>/dev/null
-    for sub in settings presets overrides hidden; do
-        if [ -d "$AF/$sub" ]; then
-            mkdir -p "$VF/$sub"
-            for f in "$AF/$sub"/*; do
-                [ -f "$f" ] || continue
-                fn=${{f##*/}}
-                case "$fn" in .*) continue ;; esac
-                cat "$f" > "$VF/$sub/$fn" 2>/dev/null
-            done
-        fi
-    done
+    copy_vault_tree "$AF"
+elif [ ! -f "$VF/active" ] && [ ! -d "$VF/settings" ]; then
+    copy_vault_tree "${{ROOT:-}}/data/data/lightvibes.app/files" || copy_vault_tree "${{ROOT:-}}/data/hmgapi/persist/light-vibes"
 fi
-OLDM="${{ROOT:-}}/data/hmgapi/mods/light-vibes/META-HMGAPI/manifest.json"
+OLD_ORIG="${{ROOT:-}}/data/hmgapi/logs/light-vibes/original_light"
+NEW_ORIG="${{ROOT:-}}/data/hmgapi/logs/synesthesia/original_light"
+if [ -f "$OLD_ORIG" ] && [ ! -f "$NEW_ORIG" ]; then
+    mkdir -p "${{ROOT:-}}/data/hmgapi/logs/synesthesia"
+    cat "$OLD_ORIG" > "$NEW_ORIG" 2>/dev/null
+fi
+if [ -d "${{ROOT:-}}/data/hmgapi/mods/light-vibes" ]; then
+    echo "Synesthesia: migrating from Light Vibes (presets and settings preserved)..."
+    H="${{ROOT:-}}/system/bin/hmgapid"
+    if [ -x "$H" ]; then
+        "$H" ping >/dev/null 2>&1 || "$H" daemon >/dev/null 2>&1
+        "$H" engine remove light-vibes --from-nemesis >/dev/null 2>&1 || true
+    fi
+    rm -rf "${{ROOT:-}}/data/nemesis/apps/hmgapi.light-vibes" 2>/dev/null
+    if [ "$(getprop sys.boot_completed)" = 1 ]; then
+        pm uninstall lightvibes.app >/dev/null 2>&1 || true
+    fi
+fi
+OLDM="${{ROOT:-}}/data/hmgapi/mods/synesthesia/META-HMGAPI/manifest.json"
 if [ -f "$OLDM" ] && ! grep -q '"uuid": "{author_uuid}"' "$OLDM" 2>/dev/null; then
-    echo "Light Vibes: migrating from previous author key (presets and settings saved to vault)..."
+    echo "Synesthesia: migrating from previous author key (presets and settings saved to vault)..."
     H="${{ROOT:-}}/system/bin/hmgapid"
     "$H" ping >/dev/null 2>&1 || "$H" daemon >/dev/null 2>&1
-    "$H" engine remove light-vibes --from-nemesis || exit 1
+    "$H" engine remove synesthesia --from-nemesis || exit 1
     if [ "$(getprop sys.boot_completed)" = 1 ]; then
-        pm uninstall lightvibes.app >/dev/null 2>&1
+        pm uninstall dev.lemoyne.synesthesia >/dev/null 2>&1
     fi
 fi
 exit 0

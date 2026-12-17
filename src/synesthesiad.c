@@ -1,5 +1,5 @@
 /*
- * lightvibesd — light-vibes
+ * synesthesiad — synesthesia (formerly Synesthesia)
  * Makes the Kia EV6 (dAudio Gen5W) ambient light react to the music that is playing.
  *
  * Audio source (no microphone, nothing inside CarPlay touched):
@@ -25,12 +25,12 @@
  *   - brightness: overall loudness vs its running average
  * Settings are one-value files in the state dir and are re-read every 2 s (no restart).
  *
- * usage:  lightvibesd <state-dir>              run the service
- *         lightvibesd --status [state-dir]     show state
- *         lightvibesd --stop-all [state-dir]   stop every running copy, loopback off
- *         lightvibesd --off [state-dir]        loopback off
- *         lightvibesd --testcall R G B [level] send one colour (and brightness)
- *         lightvibesd --analyze <file.raw> [state-dir]  dry run over raw S16LE stereo 48 kHz
+ * usage:  synesthesiad <state-dir>              run the service
+ *         synesthesiad --status [state-dir]     show state
+ *         synesthesiad --stop-all [state-dir]   stop every running copy, loopback off
+ *         synesthesiad --off [state-dir]        loopback off
+ *         synesthesiad --testcall R G B [level] send one colour (and brightness)
+ *         synesthesiad --analyze <file.raw> [state-dir]  dry run over raw S16LE stereo 48 kHz
  *
  * The app's Report a problem page asks for a lamp test through files/diag/ (see "lamp test" below).
  */
@@ -56,7 +56,7 @@
 #include <pthread.h>
 #include <tinyalsa/asoundlib.h>
 
-#define VERSION "0.8.1"
+#define VERSION "0.9.0"
 #define BOOT_SETTLE_SEC 35
 #define MAX_RATE 48000
 static int rate = MAX_RATE;   /* the capture side only runs at the rate playback is using */
@@ -98,12 +98,14 @@ static const char *active_palette = "kia";
 static const char *build_prop_path = "/system/build.prop";
 static const char *hmgapi_json_path = "/data/hmgapi/settings/hmgapi.json";
 static const char *block_light_path = "/data/hmgapi/settings/allow/block_ambient_light";
-static const char *vault_dir = "/data/hmgapi/persist/light-vibes";
+static const char *vault_dir = "/data/hmgapi/persist/synesthesia";
+static const char *legacy_vault_dir = "/data/hmgapi/persist/light-vibes";
+static const char *legacy_app_files = "/data/data/dev.lemoyne.synesthesia/files";
 static const char *vehicle_sock_name = "hmgapi-vehicle";
 static const char *uptime_path = "/proc/uptime";
 
 /* ---------- config ---------- */
-static const char *log_path = "/data/hmgapi/logs/light-vibes/lightvibesd.log";
+static const char *log_path = "/data/hmgapi/logs/synesthesia/synesthesiad.log";
 
 typedef struct { int lo, hi, color, hex_rgb; double gain; int r, g, b; } Band;   /* color = wheel index, or -1 for #RRGGBB snapped to active vivid wheel */
 
@@ -372,7 +374,7 @@ static void load_config(const char *dir) {
     C.enabled = cfg_int("enabled", 1);
     C.debug = cfg_int("debug", 0);
     cfg_str("mode", C.mode, sizeof C.mode, repo ? "spectrum" : "beat");
-    if (!strcmp(C.mode, "drop")) snprintf(C.mode, sizeof C.mode, "synesthesia");
+    if (!strcmp(C.mode, "drop") || !strcmp(C.mode, "prism")) snprintf(C.mode, sizeof C.mode, "synesthesia");
     C.min_interval_ms = clampi(cfg_int("min_interval_ms", repo ? 100 : 50), 20, 5000);
     C.speed_low = clampi(cfg_int("speed_low", 0), 0, 300);
     C.speed_high = clampi(cfg_int("speed_high", 80), 0, 300);
@@ -459,10 +461,12 @@ static int beat_pulse_enabled(void) {
 /* the app's settings folder, the persistent vault across APK reinstalls, or the shipped defaults */
 static const char *settings_dir = "", *fallback_dir = "";
 static char vault_settings_buf[360];
+static int vault_import_legacy_if_needed(void);
 static const char *active_dir(void) {
     struct stat st;
     if (!stat(settings_dir, &st)) return settings_dir;
     if (vault_dir && vault_dir[0]) {
+        (void)vault_import_legacy_if_needed();
         snprintf(vault_settings_buf, sizeof vault_settings_buf, "%s/settings", vault_dir);
         if (!stat(vault_settings_buf, &st)) return vault_settings_buf;
     }
@@ -495,9 +499,9 @@ static long long config_stamp(void) {
     return newest;
 }
 
-/* ---------- persistent preset & settings vault (/data/hmgapi/persist/light-vibes) ----------
+/* ---------- persistent preset & settings vault (/data/hmgapi/persist/synesthesia) ----------
    Preserves custom presets, built-in overrides, hidden markers, active preset, and settings across
-   signing-key migrations or APK reinstalls where pm uninstall wipes /data/data/lightvibes.app/files. */
+   signing-key migrations or APK reinstalls where pm uninstall wipes /data/data/dev.lemoyne.synesthesia/files. */
 static const char *const VAULT_SUBDIRS[4] = {"settings", "presets", "overrides", "hidden"};
 
 static void app_files_from_settings(const char *sdir, char *out, size_t n) {
@@ -631,8 +635,40 @@ static int vault_save_files(const char *app_files) {
     }
     return 1;
 }
+static int vault_has_data(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    char p[512]; struct stat st;
+    snprintf(p, sizeof p, "%s/active", dir);
+    if (!lstat(p, &st) && S_ISREG(st.st_mode)) return 1;
+    snprintf(p, sizeof p, "%s/settings", dir);
+    return dir_has_entries(p);
+}
+static int vault_import_legacy_if_needed(void) {
+    if (!vault_dir || !vault_dir[0] || vault_has_data(vault_dir)) return 0;
+    const char *srcs[2] = {legacy_app_files, legacy_vault_dir};
+    for (int s = 0; s < 2; s++) {
+        const char *src = srcs[s];
+        if (!vault_has_data(src)) continue;
+        char parent[360]; snprintf(parent, sizeof parent, "%s", vault_dir);
+        char *sl = strrchr(parent, '/');
+        if (sl && sl > parent) { *sl = 0; mkdir(parent, 0755); }
+        mkdir(vault_dir, 0700); chmod(vault_dir, 0700);
+        char sp[512], vp[512]; struct stat st;
+        snprintf(sp, sizeof sp, "%s/active", src);
+        snprintf(vp, sizeof vp, "%s/active", vault_dir);
+        if (!lstat(sp, &st) && S_ISREG(st.st_mode)) copy_plain_file(sp, vp, 0600, 0, 0, 0);
+        for (int i = 0; i < 4; i++) {
+            snprintf(sp, sizeof sp, "%s/%s", src, VAULT_SUBDIRS[i]);
+            snprintf(vp, sizeof vp, "%s/%s", vault_dir, VAULT_SUBDIRS[i]);
+            if (dir_has_entries(sp)) mirror_flat_dir(sp, vp, 0700, 0600, 0, 0, 0, 0);
+        }
+        return 1;
+    }
+    return 0;
+}
 static int vault_restore_files(const char *app_files) {
     if (!vault_dir || !vault_dir[0] || !app_files || !app_files[0]) return 0;
+    (void)vault_import_legacy_if_needed();
     char p[512], vp[512]; struct stat st, pst;
     snprintf(vp, sizeof vp, "%s/active", vault_dir);
     int v_active = (!lstat(vp, &st) && S_ISREG(st.st_mode));
@@ -826,20 +862,20 @@ static int helper_start_locked(void) {
     }
     if (helper_failed || C.dry) return 0;
     if (helper_retry_after > 0 && now_ms() < helper_retry_after) return 0;
-    char apk[320] = "/data/hmgapi/mods/light-vibes/app/LightVibes.apk";
+    char apk[320] = "/data/hmgapi/mods/synesthesia/app/Synesthesia.apk";
     if (!helper_cmd_override) {
         if (access("/system/bin/app_process", X_OK) != 0) { helper_failed = 1; return 0; }
         char exe[256]; ssize_t elen = readlink("/proc/self/exe", exe, sizeof exe - 1);
         if (elen > 0) {
             exe[elen] = 0;
             char *sl = strrchr(exe, '/');
-            if (sl) { *sl = 0; snprintf(apk, sizeof apk, "%s/app/LightVibes.apk", exe); }
+            if (sl) { *sl = 0; snprintf(apk, sizeof apk, "%s/app/Synesthesia.apk", exe); }
         }
-        if (access(apk, R_OK) != 0) snprintf(apk, sizeof apk, "/data/hmgapi/mods/light-vibes/app/LightVibes.apk");
+        if (access(apk, R_OK) != 0) snprintf(apk, sizeof apk, "/data/hmgapi/mods/synesthesia/app/Synesthesia.apk");
         if (access(apk, R_OK) != 0) { helper_failed = 1; return 0; }
         mkdir("/data/hmgapi/logs", 0755);
-        mkdir("/data/hmgapi/logs/light-vibes", 0755);
-        mkdir("/data/hmgapi/logs/light-vibes/dalvik-cache", 0755);
+        mkdir("/data/hmgapi/logs/synesthesia", 0755);
+        mkdir("/data/hmgapi/logs/synesthesia/dalvik-cache", 0755);
     }
     int in_p[2], out_p[2];
     if (pipe(in_p) != 0) return 0;
@@ -858,9 +894,9 @@ static int helper_start_locked(void) {
             _exit(127);
         }
         setenv("CLASSPATH", apk, 1);
-        setenv("ANDROID_DATA", "/data/hmgapi/logs/light-vibes", 1);
+        setenv("ANDROID_DATA", "/data/hmgapi/logs/synesthesia", 1);
         unsetenv("LD_PRELOAD");
-        char *a[] = {"/system/bin/app_process", "/system/bin", "lightvibes.app.LampHelper", C.svc_name, (char *)HEV_SERVICE, NULL};
+        char *a[] = {"/system/bin/app_process", "/system/bin", "dev.lemoyne.synesthesia.LampHelper", C.svc_name, (char *)HEV_SERVICE, NULL};
         execve(a[0], a, environ);
         _exit(127);
     }
@@ -1005,7 +1041,7 @@ static int parse_status_line(const char *s, int *v, int n) {
 /* The user's own lamp setting, also on disk: "r g b brightness drive_mode dirty dim" (older files have no dim). dirty = we were driving
    the lamp when it was written. If that's still set at the next start, the car was switched off or we
    crashed mid-song, and the lamp is showing our colour, not theirs: the file is the truth, not the lamp. */
-static const char *light_state_path = "/data/hmgapi/logs/light-vibes/user_light";
+static const char *light_state_path = "/data/hmgapi/logs/synesthesia/user_light";
 static int light_file_load(const char *path, int *s) {
     FILE *f = fopen(path, "r"); if (!f) return 0;
     int k = fscanf(f, "%d %d %d %d %d %d %d", &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6]);
@@ -1031,7 +1067,7 @@ static int light_file_write(const char *path, const int *s) {
     return 1;
 }
 /* the owner's colour, for the app's Pulse colour card (world-readable, like the units) */
-static const char *public_colour_path = "/data/hmgapi/public/light-vibes/user_color";
+static const char *public_colour_path = "/data/hmgapi/public/synesthesia/user_color";
 static void publish_user_colour(void) {
     char dir[300], tmp[320]; snprintf(dir, sizeof dir, "%s", public_colour_path);
     char *sl = strrchr(dir, '/'); if (sl) { *sl = 0; mkdir(dir, 0755); chmod(dir, 0755); }
@@ -1239,20 +1275,28 @@ static void restore_base(void) {
     say("restored user colour %d %d %d, brightness raw %d, drive-mode colour %d", base.r, base.g, base.b, base.bright_raw, base.drive_mode);
 }
 
-/* The owner's ambient light settings as they were when Light Vibes was turned on (installed, turned on in HMG-API, or
+/* The owner's ambient light settings as they were when Synesthesia was turned on (installed, turned on in HMG-API, or
    switched on in the app): colour, brightness, dimmed in dark and Link to Drive Mode. Put back when it's turned off,
    uninstalled or updated (HMG-API stops the service, with a few seconds' warning) or switched off in the app, whatever
-   Light Vibes changed meanwhile. Only Pulse's "also set as car's color" changes it, as the owner's new colour. A record
-   left by a power cut is kept, so it still holds the settings from before Light Vibes. Same format as user_light. */
-static const char *original_path = "/data/hmgapi/logs/light-vibes/original_light";
+   Synesthesia changed meanwhile. Only Pulse's "also set as car's color" changes it, as the owner's new colour. A record
+   left by a power cut is kept, so it still holds the settings from before Synesthesia. Same format as user_light. */
+static const char *original_path = "/data/hmgapi/logs/synesthesia/original_light";
+static const char *legacy_original_path = "/data/hmgapi/logs/light-vibes/original_light";
 static void original_record(void) {
     int s[7];
     if (C.dry || light_file_load(original_path, s)) return;
+    if (legacy_original_path && legacy_original_path[0] && light_file_load(legacy_original_path, s)) {
+        s[5] = 0;
+        if (light_file_write(original_path, s)) {
+            say("migrated ambient light settings from Light Vibes: rgb %d %d %d, brightness raw %d, link to drive mode %d, dimmed in dark %d", s[0], s[1], s[2], s[3], s[4], s[6]);
+            return;
+        }
+    }
     if (!saved_load(s) || s[5]) { snapshot_base(); base.valid = 0; }
-    if (!saved_load(s) || s[5]) { say("couldn't read the ambient light settings to keep for when Light Vibes is turned off"); return; }
+    if (!saved_load(s) || s[5]) { say("couldn't read the ambient light settings to keep for when Synesthesia is turned off"); return; }
     s[5] = 0;
     if (light_file_write(original_path, s))
-        say("kept the ambient light settings to put back when Light Vibes is turned off: rgb %d %d %d, brightness raw %d, link to drive mode %d, dimmed in dark %d", s[0], s[1], s[2], s[3], s[4], s[6]);
+        say("kept the ambient light settings to put back when Synesthesia is turned off: rgb %d %d %d, brightness raw %d, link to drive mode %d, dimmed in dark %d", s[0], s[1], s[2], s[3], s[4], s[6]);
 }
 static void original_restore(void) {
     int s[7];
@@ -1264,7 +1308,7 @@ static void original_restore(void) {
     saved_write(0);
     base.valid = 0;
     unlink(original_path);
-    say("put back the ambient light settings from before Light Vibes: rgb %d %d %d, brightness raw %d, link to drive mode %d, dimmed in dark %d", s[0], s[1], s[2], s[3], s[4], s[6]);
+    say("put back the ambient light settings from before Synesthesia: rgb %d %d %d, brightness raw %d, link to drive mode %d, dimmed in dark %d", s[0], s[1], s[2], s[3], s[4], s[6]);
 }
 /* Pulse's "also set as car's color": the owner's new colour, with Link to Drive Mode off so it shows */
 static void original_set_colour(int r, int g, int b) {
@@ -2180,7 +2224,7 @@ static void meter(Meter *m, Ana *a, Frame f, long long t) {
 }
 
 /* ---------- live meter for the app: lines on an abstract socket, ~10 a second (no disk writes) ---------- */
-#define METER_SOCKET "light-vibes.meter"
+#define METER_SOCKET "synesthesia.meter"
 #define METER_CLIENTS 4
 static int meter_srv = -1, meter_cl[METER_CLIENTS] = {-1, -1, -1, -1}, meter_oldest;
 static void meter_listen(void) {
@@ -2424,7 +2468,7 @@ static int diag_hold_ms = 2000;       /* each colour and level stays this long, 
 static int diag_pending;
 static char diag_buf[DIAG_RESULT_MAX]; static int diag_len;
 static const char *getprop_bin = "/system/bin/getprop", *hmgapi_dir = "/data/hmgapi";
-static const char *report_dir = "/data/hmgapi/public/light-vibes";
+static const char *report_dir = "/data/hmgapi/public/synesthesia";
 static const char *usb_roots[4] = {"/storage/usb0", "/storage/usb1", "/storage/usb2", NULL};
 static int usb_any_folder;            /* tests: a folder counts as a stick without being a mount point */
 
@@ -2499,7 +2543,7 @@ static void diag_about_car(void) {
     char mods[200] = ""; int n = 0; snprintf(p, sizeof p, "%s/mods", hmgapi_dir);
     DIR *d = opendir(p); struct dirent *e;
     while (d && (e = readdir(d))) {
-        if (e->d_name[0] == '.' || !strcmp(e->d_name, "light-vibes")) continue;
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "synesthesia") || !strcmp(e->d_name, "light-vibes")) continue;
         n += snprintf(mods + n, sizeof mods - n, "%s%s", n ? "," : "", e->d_name);
         if (n >= (int)sizeof mods) { n = sizeof mods - 1; break; }
     }
@@ -2610,7 +2654,7 @@ static int write_report(const char *path, const char *colour, const char *bright
     fchmod(fd, 0644);
     FILE *f = fdopen(fd, "w");
     if (!f) { close(fd); return 0; }
-    fprintf(f, "Light Vibes report\nseen_colour=%s\nseen_brightness=%s\n%s\n--- log ---\n", colour, bright, diag_buf);
+    fprintf(f, "Synesthesia report\nseen_colour=%s\nseen_brightness=%s\n%s\n--- log ---\n", colour, bright, diag_buf);
     log_tail(f, 200, NULL);
     int ok = !fflush(f) && !fsync(fd);
     fclose(f);
@@ -2762,15 +2806,15 @@ static void tune_start(int srate) {
         return;
     }
     char root[280], stamp_str[32];
-    snprintf(root, sizeof root, "%s/Light Vibes tuning", stick);
+    snprintf(root, sizeof root, "%s/Synesthesia tuning", stick);
     mkdir(root, 0777);
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     strftime(stamp_str, sizeof stamp_str, "tune-%Y%m%d-%H%M%S", &tm);
-    snprintf(tune.rel, sizeof tune.rel, "Light Vibes tuning/%s", stamp_str);
+    snprintf(tune.rel, sizeof tune.rel, "Synesthesia tuning/%s", stamp_str);
     snprintf(tune.dir, sizeof tune.dir, "%s/%s", root, stamp_str);
     int dir_ok = (mkdir(tune.dir, 0777) == 0);
     for (int suffix = 2; !dir_ok && errno == EEXIST && suffix < 20; suffix++) {
-        snprintf(tune.rel, sizeof tune.rel, "Light Vibes tuning/%s-%d", stamp_str, suffix);
+        snprintf(tune.rel, sizeof tune.rel, "Synesthesia tuning/%s-%d", stamp_str, suffix);
         snprintf(tune.dir, sizeof tune.dir, "%s/%s-%d", root, stamp_str, suffix);
         dir_ok = (mkdir(tune.dir, 0777) == 0);
     }
@@ -2802,7 +2846,7 @@ static void tune_start(int srate) {
     first_line_of(a1, prod, sizeof prod);
     first_line_of(a2, pname, sizeof pname);
     int hn = snprintf(tune.sess_hdr, sizeof tune.sess_hdr,
-        "Light Vibes tuning capture\nversion=%s\ntimestamp=%s\nsample_rate=%d\n"
+        "Synesthesia tuning capture\nversion=%s\ntimestamp=%s\nsample_rate=%d\n"
         "product=%s\nname=%s\npalette=%s (setting=%s)\n"
         "mode=%s\npreset=%s\nbrightness=%d..%d (fixed=%d, curve=%s, range_db=%d, dim=%d)\n"
         "auto_bpm=%d\nsensitivity=%d\nbeat_hz=%d-%d\nbeat_avg_ms=%d\nmin_beat_ms=%d\n"
@@ -2873,16 +2917,16 @@ static void diag_save(const char *req) {
     if (!diag_len) diag_about_car();     /* the service restarted since the test */
     char path[400], name[64], usb[200] = "none";
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-    strftime(name, sizeof name, "light-vibes-report-%Y%m%d-%H%M.txt", &tm);
+    strftime(name, sizeof name, "synesthesia-report-%Y%m%d-%H%M.txt", &tm);
     mkdir(report_dir, 0755); chmod(report_dir, 0755);    /* adb pull, as the shell user */
     snprintf(path, sizeof path, "%s/report.txt", report_dir);
     int kept = write_report(path, colour, bright);
     for (int i = 0; usb_roots[i]; i++) {
         if (!is_stick(usb_roots[i])) continue;
-        char d[300]; snprintf(d, sizeof d, "%s/Light Vibes reports", usb_roots[i]);
+        char d[300]; snprintf(d, sizeof d, "%s/Synesthesia reports", usb_roots[i]);
         mkdir(d, 0777);
         snprintf(path, sizeof path, "%s/%s", d, name);
-        if (write_report(path, colour, bright)) { snprintf(usb, sizeof usb, "%.60s/Light Vibes reports/%s", usb_roots[i], name); sync(); break; }
+        if (write_report(path, colour, bright)) { snprintf(usb, sizeof usb, "%.60s/Synesthesia reports/%s", usb_roots[i], name); sync(); break; }
     }
     say("report saved: owner saw colour %s, brightness %s; USB %s", colour, bright, usb);
     dkv("seen", "%s/%s", colour, bright);
@@ -2913,14 +2957,14 @@ static void append_captured_color(int r, int g, int b, int br, int dim, int dm, 
     snprintf(usb_out, usb_sz, "none");
     const char *stick = find_stick();
     if (stick) {
-        char d[300]; snprintf(d, sizeof d, "%s/Light Vibes reports", stick);
+        char d[300]; snprintf(d, sizeof d, "%s/Synesthesia reports", stick);
         mkdir(d, 0777);
         snprintf(path, sizeof path, "%s/captured-colors.txt", d);
         fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
         if (fd >= 0) {
             fchmod(fd, 0644);
             if (write(fd, line, n) == n && !fsync(fd)) {
-                snprintf(usb_out, usb_sz, "%.60s/Light Vibes reports/captured-colors.txt", stick);
+                snprintf(usb_out, usb_sz, "%.60s/Synesthesia reports/captured-colors.txt", stick);
                 sync();
             }
             close(fd);
@@ -3167,8 +3211,8 @@ static int energy_scale = TRIP_SCALE_DEFAULT;     /* percent, from the trip_scal
 /* ---------- the energy sampler: its own thread, from car start to car off, whatever mode is on ----------
    The head unit starts with the car, so "this trip" is this boot. Its state is kept in a file with the boot's id, so
    restarting the service (an update) carries on with the same trip. */
-static const char *trip_path = "/data/hmgapi/logs/light-vibes/trip";
-static const char *energy_log_path = "/data/hmgapi/logs/light-vibes/energy.log";
+static const char *trip_path = "/data/hmgapi/logs/synesthesia/trip";
+static const char *energy_log_path = "/data/hmgapi/logs/synesthesia/energy.log";
 static const char *boot_id_path = "/proc/sys/kernel/random/boot_id";
 static pthread_mutex_t en_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -3228,7 +3272,7 @@ static void energy_log(long long t, const long long *raw, long long clim_w, long
     fclose(f);
 }
 /* the app shows the car's units: it reads them from here (world-readable, like the reports) */
-static const char *units_path = "/data/hmgapi/public/light-vibes/units";
+static const char *units_path = "/data/hmgapi/public/synesthesia/units";
 static void units_publish(void) {
     char dir[300], tmp[320]; snprintf(dir, sizeof dir, "%s", units_path);
     char *sl = strrchr(dir, '/'); if (sl) { *sl = 0; mkdir(dir, 0755); chmod(dir, 0755); }
@@ -3321,7 +3365,7 @@ static int read_avg_eff(double *v, int want_km);
 #define HISTORY_FLUSH_ROWS 30
 #define HISTORY_MAX_ROWS 28800              /* 8 hours */
 #define HISTORY_MIN_ROWS 60                 /* a minute: shorter drives don't push the one before out */
-static const char *history_dir = "/data/hmgapi/public/light-vibes";
+static const char *history_dir = "/data/hmgapi/public/synesthesia";
 static pthread_mutex_t hist_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { char key[96]; int rows; long long start; char buf[HISTORY_FLUSH_ROWS * 64 + 64]; int nbuf; long long avg_t; double avg; int avg_ok; } hist;
 static void history_path(char *out, size_t n, int which) { snprintf(out, n, "%s/drive_%d.csv", history_dir, which); }
@@ -3593,7 +3637,7 @@ static int is_other_daemon(pid_t pid) {
     cl[n] = 0;
     const char *exe = cl, *arg1 = cl + strlen(cl) + 1;
     if (arg1 >= cl + n) arg1 = "";
-    if (!strstr(exe, "lightvibesd")) return 0;
+    if (!strstr(exe, "synesthesiad") && !strstr(exe, "synesthesiad")) return 0;
     return arg1[0] != '-';            /* --status / --off / --analyze ... are one-shot tools */
 }
 static int same_binary(pid_t pid) {
@@ -3625,10 +3669,10 @@ static void stop_other_instances(void) {
     for (;;) {
         pid_t all[32], old[32]; int n = list_daemons(all, 32), no = 0; pid_t twin = 0;
         for (int i = 0; i < n; i++) { if (same_binary(all[i])) twin = all[i]; else old[no++] = all[i]; }
-        for (int i = 0; i < no; i++) say("outdated lightvibesd running (pid %d) — stopping it", old[i]);
+        for (int i = 0; i < no; i++) say("outdated synesthesiad running (pid %d) — stopping it", old[i]);
         if (no) stop_pids(old, no);
         if (!twin) return;
-        say("an identical lightvibesd is already running (pid %d) — standing by", twin);
+        say("an identical synesthesiad is already running (pid %d) — standing by", twin);
         while (!stop_flag && kill(twin, 0) == 0) sleep(5);
         if (stop_flag) return;
         say("pid %d exited — taking over", twin);
@@ -3729,13 +3773,13 @@ static int boot_uptime_sec(void) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    const char *defdir = "/data/data/lightvibes.app/files/settings";
+    const char *defdir = "/data/data/dev.lemoyne.synesthesia/files/settings";
 
     if (argc >= 2 && (!strcmp(argv[1], "--off") || !strcmp(argv[1], "--stop-all"))) {
         load_config(argc >= 3 ? argv[2] : defdir);
         if (!strcmp(argv[1], "--stop-all")) {
             pid_t f[32]; int n = list_daemons(f, 32);
-            for (int i = 0; i < n; i++) say("stopping lightvibesd pid %d", f[i]);
+            for (int i = 0; i < n; i++) say("stopping synesthesiad pid %d", f[i]);
             stop_pids(f, n);
         }
         return set_loopback(0) ? 1 : 0;
@@ -3772,13 +3816,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "--vault-save")) {
-        const char *af = argc >= 3 ? argv[2] : "/data/data/lightvibes.app/files";
+        const char *af = argc >= 3 ? argv[2] : "/data/data/dev.lemoyne.synesthesia/files";
         if (argc >= 4) vault_dir = argv[3];
         vault_save_files(af);
         return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "--vault-restore")) {
-        const char *af = argc >= 3 ? argv[2] : "/data/data/lightvibes.app/files";
+        const char *af = argc >= 3 ? argv[2] : "/data/data/dev.lemoyne.synesthesia/files";
         if (argc >= 4) vault_dir = argv[3];
         vault_restore_files(af);
         return 0;
@@ -3788,7 +3832,7 @@ int main(int argc, char **argv) {
         if (!C.debug) C.debug = 2;
         return analyze_file(argv[2]);
     }
-    if (argc < 2 || argv[1][0] == '-') { fprintf(stderr, "usage: lightvibesd <state-dir> [fallback-dir] | --status | --log [lines] [filter] | --stop-all | --off | --testcall R G B [level] | --analyze file.wav|file.raw [dir] | --vault-save [files-dir] | --vault-restore [files-dir]\n"); return 2; }
+    if (argc < 2 || argv[1][0] == '-') { fprintf(stderr, "usage: synesthesiad <state-dir> [fallback-dir] | --status | --log [lines] [filter] | --stop-all | --off | --testcall R G B [level] | --analyze file.wav|file.raw [dir] | --vault-save [files-dir] | --vault-restore [files-dir]\n"); return 2; }
 
     settings_dir = argv[1];
     if (argc >= 3) fallback_dir = argv[2];
@@ -3798,7 +3842,7 @@ int main(int argc, char **argv) {
     diag_set_dir(settings_dir);
     load_config(active_dir());
     log_open();
-    say("lightvibesd %s starting", VERSION);
+    say("synesthesiad %s starting", VERSION);
     if (restored_vault_at_boot) say("restored presets and settings from persistent vault (%s)", vault_dir);
     long long vault_stamp = app_tree_stamp(app_files);
     if (vault_stamp > 0) vault_save_files(app_files);

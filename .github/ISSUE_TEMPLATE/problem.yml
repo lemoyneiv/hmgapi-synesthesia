@@ -6,7 +6,7 @@ body:
     id: summary
     attributes:
       label: Report from the app
-      description: Scan the code on the Report a problem page and this fills in by itself. No code? Say which version of Light Vibes and HMG-API you have.
+      description: Scan the code on the Report a problem page and this fills in by itself. No code? Say which version of Synesthesia and HMG-API you have.
       render: text
     validations:
       required: true
@@ -39,4 +39,4 @@ body:
     id: file
     attributes:
       label: Report file (optional)
-      description: With a USB stick in when you run the test, the file is in the "Light Vibes reports" folder. Drag it here.
+      description: With a USB stick in when you run the test, the file is in the "Synesthesia reports" folder. Drag it here.

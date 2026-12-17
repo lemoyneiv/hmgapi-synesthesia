@@ -1,6 +1,6 @@
-package lightvibes.app;
+package dev.lemoyne.synesthesia;
 
-import static lightvibes.app.Ui.*;
+import static dev.lemoyne.synesthesia.Ui.*;
 
 import android.content.Context;
 import android.graphics.Canvas;

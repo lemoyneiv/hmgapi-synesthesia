@@ -1,6 +1,6 @@
-package lightvibes.app;
+package dev.lemoyne.synesthesia;
 
-import static lightvibes.app.Ui.*;
+import static dev.lemoyne.synesthesia.Ui.*;
 
 import android.content.Context;
 import android.graphics.Canvas;
@@ -20,12 +20,12 @@ import java.util.Locale;
 
 /**
  * The current drive's reading over time (speed, power or efficiency), drawn in the colour the ambient light had, or
- * would have had, at each moment with the colours and range set now. lightvibesd records a row a second; the app reads
- * what's on disk (/data/hmgapi/public/light-vibes/drive_0.csv) and gets every new row live on the meter socket
- * ("hist <row>", "histdrive <start>"); see history_tick() in lightvibesd.c.
+ * would have had, at each moment with the colours and range set now. synesthesiad records a row a second; the app reads
+ * what's on disk (/data/hmgapi/public/synesthesia/drive_0.csv) and gets every new row live on the meter socket
+ * ("hist <row>", "histdrive <start>"); see history_tick() in synesthesiad.c.
  */
 final class HistoryView extends View {
-    /** What the line's colour is for a value: the same pick as lightvibesd's. */
+    /** What the line's colour is for a value: the same pick as synesthesiad's. */
     interface Colours {
         int at(double value);
     }
@@ -35,7 +35,7 @@ final class HistoryView extends View {
         double of(Drive d, int i);
     }
 
-    /** A drive as lightvibesd records it: seconds since the epoch, km/h, kW, and mi/kWh (this trip, car's average). */
+    /** A drive as synesthesiad records it: seconds since the epoch, km/h, kW, and mi/kWh (this trip, car's average). */
     static final class Drive {
         long start;
         int n;
@@ -44,7 +44,7 @@ final class HistoryView extends View {
 
         long seconds() { return n < 2 ? 0 : t[n - 1] - t[0]; }
 
-        /** one row as lightvibesd writes it: "epoch km/h kW trip avg", "-" for none; older or repeated rows are skipped */
+        /** one row as synesthesiad writes it: "epoch km/h kW trip avg", "-" for none; older or repeated rows are skipped */
         boolean add(String line) {
             String[] p = line.trim().split("\\s+");
             if (p.length < 5) return false;
@@ -62,7 +62,7 @@ final class HistoryView extends View {
         }
     }
 
-    static final String DIR = "/data/hmgapi/public/light-vibes";
+    static final String DIR = "/data/hmgapi/public/synesthesia";
 
     /** the current (or last) drive, as far as it's on disk */
     static Drive load() {
