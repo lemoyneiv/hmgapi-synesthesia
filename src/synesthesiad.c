@@ -56,8 +56,12 @@
 #include <pthread.h>
 #include <tinyalsa/asoundlib.h>
 
-#define VERSION "0.9.0"
+#define VERSION "0.9.1"
 #define BOOT_SETTLE_SEC 35
+#define WAKE_SETTLE_MS 12000
+#define LOOPBACK_DRAIN_MS 6000
+static int wake_settle_ms = WAKE_SETTLE_MS;
+static int loopback_drain_ms = LOOPBACK_DRAIN_MS;
 #define MAX_RATE 48000
 static int rate = MAX_RATE;   /* the capture side only runs at the rate playback is using */
 #define SOURCE_START_MS 2000  /* Android-mixer audio must last this long: it also carries short system sounds */
@@ -3770,6 +3774,22 @@ static int boot_uptime_sec(void) {
     fclose(f);
     return (int)up;
 }
+/* Warm resume from parked standby: hold off enabling I2S loopback, opening pcmC0D2c, or spawning
+   LampHelper while Wireless AA / CarPlay and EQ Engine's 48 kHz mixer transition settle. */
+static int wake_settle_pending(long long now, long long *wake_settle_until) {
+    if (!*wake_settle_until) return 0;
+    if (now < *wake_settle_until) return 1;
+    *wake_settle_until = 0;
+    return 0;
+}
+/* Parked standby loopback release: wait for active playback (e.g. accessory/AA teardown audio) to
+   stop before flipping the hardware "Device2 Tx to Rx Internal Loopback Mode" codec switch off,
+   capped at loopback_drain_ms so a stuck stream never holds loopback open indefinitely. */
+static int dormant_should_release_loopback(int tapped, int playing_rate, long long now, long long dormant_since) {
+    if (!tapped) return 0;
+    if (!playing_rate) return 1;
+    return (dormant_since > 0 && now - dormant_since >= loopback_drain_ms) ? 1 : 0;
+}
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3870,6 +3890,7 @@ int main(int argc, char **argv) {
     startup_restore();
     if (C.enabled) original_record(); else original_restore();
     int was_enabled = C.enabled, was_dormant = 0, was_blocked = 0;
+    long long wake_settle_until = 0, dormant_since = 0;
 
     short *buf = malloc(sizeof(short) * PERIOD * CH);
     int lights_active = 0;
@@ -3910,14 +3931,28 @@ int main(int argc, char **argv) {
         }
         poll_cabin_state();
         if (cabin_dormant) {
+            wake_settle_until = 0;
+            if (!dormant_since) dormant_since = now_outer;
             if (lights_active) { restore_base(); lights_active = 0; base.valid = 0; }
-            if (tapped) { set_loopback(0); tapped = 0; }
             history_stop();
             helper_stop_idle();
             if (!was_dormant) { was_dormant = 1; say("car entered parked standby — releasing audio and lamp helper"); }
-            usleep(1000 * 1000); continue;
+            if (dormant_should_release_loopback(tapped, music_rate(), now_outer, dormant_since)) {
+                set_loopback(0);
+                tapped = 0;
+            }
+            usleep((tapped ? 250 : 1000) * 1000); continue;
         }
-        if (was_dormant) { was_dormant = 0; say("car woke from parked standby"); }
+        dormant_since = 0;
+        if (was_dormant) {
+            was_dormant = 0;
+            if (wake_settle_ms > 0) {
+                wake_settle_until = now_outer + wake_settle_ms;
+                say("car woke from parked standby — waiting %ds for audio and projection startup", (wake_settle_ms + 999) / 1000);
+            } else {
+                say("car woke from parked standby");
+            }
+        }
         if (ambient_blocked()) {
             if (lights_active) { restore_base(); lights_active = 0; base.valid = 0; }
             if (tapped) { set_loopback(0); tapped = 0; }
@@ -3928,6 +3963,9 @@ int main(int argc, char **argv) {
         if (!C.enabled) {
             if (tapped) { set_loopback(0); tapped = 0; say("switched off in settings"); }
             usleep(500 * 1000); continue;
+        }
+        if (wake_settle_pending(now_outer, &wake_settle_until)) {
+            usleep(250 * 1000); continue;
         }
         if (gauge_mode()) {
             if (tapped) { set_loopback(0); tapped = 0; }

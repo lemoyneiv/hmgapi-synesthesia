@@ -1301,6 +1301,23 @@ int main(void) {
             vault_dir = pv; legacy_vault_dir = plv; legacy_app_files = pla; settings_dir = ps;
             original_path = po; legacy_original_path = plo;
         }
+        {   /* 9g. v0.9.1 warm-wake projection settle guard & parked standby active-audio loopback drain */
+            long long settle_until = 10000 + wake_settle_ms;
+            assert(wake_settle_ms == 12000 && loopback_drain_ms == 6000);
+            assert(wake_settle_pending(10000, &settle_until) == 1 && settle_until == 22000);
+            assert(wake_settle_pending(21999, &settle_until) == 1 && settle_until == 22000);
+            assert(wake_settle_pending(22000, &settle_until) == 0 && settle_until == 0);
+            assert(wake_settle_pending(25000, &settle_until) == 0);
+
+            /* Loopback waits while teardown audio is still playing (48 kHz) up to 6 s cap, then releases cleanly */
+            assert(dormant_should_release_loopback(0, 48000, 50000, 50000) == 0);
+            assert(dormant_should_release_loopback(1, 0,     50000, 50000) == 1);   /* silent: immediate release */
+            assert(dormant_should_release_loopback(1, 48000, 50000, 50000) == 0);   /* playing at t+0s: hold */
+            assert(dormant_should_release_loopback(1, 48000, 53500, 50000) == 0);   /* playing at t+3.5s: hold */
+            assert(dormant_should_release_loopback(1, 0,     53750, 50000) == 1);   /* playback stops at t+3.75s: release */
+            assert(dormant_should_release_loopback(1, 48000, 55999, 50000) == 0);   /* just before 6s cap: hold */
+            assert(dormant_should_release_loopback(1, 48000, 56000, 50000) == 1);   /* 6s safety cap reached: release */
+        }
     }
 
     char rm[120]; snprintf(rm, sizeof rm, "rm -rf %s", lamp_dir); assert(!system(rm));
