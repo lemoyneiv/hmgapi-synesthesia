@@ -1318,6 +1318,33 @@ int main(void) {
             assert(dormant_should_release_loopback(1, 48000, 55999, 50000) == 0);   /* just before 6s cap: hold */
             assert(dormant_should_release_loopback(1, 48000, 56000, 50000) == 1);   /* 6s safety cap reached: release */
         }
+        {   /* 9h. v0.9.3 EQ Engine hold guard & sample-rate stability helper */
+            char hp[240], pbuf[32];
+            snprintf(hp, sizeof hp, "%s/eq_hold.pid", lamp_dir);
+            const char *prev_hp = eq_hold_pid_path;
+            eq_hold_pid_path = hp;
+            assert(eq_engine_hold_active() == 0);   /* absent */
+            snprintf(pbuf, sizeof pbuf, "%d\n", (int)getpid());
+            write_file(hp, pbuf);
+            assert(eq_engine_hold_active() == 1);   /* live PID */
+            write_file(hp, "99999999\n");
+            assert(eq_engine_hold_active() == 0);   /* stale dead PID */
+            write_file(hp, "");
+            assert(eq_engine_hold_active() == 0);   /* empty/invalid PID */
+            remove(hp);
+            eq_hold_pid_path = prev_hp;
+
+            int cr = 0; long long cs = 0;
+            assert(rate_stable_ms == 1500);
+            assert(rate_is_stable(0, 1000, &cr, &cs) == 0 && cr == 0 && cs == 0);
+            assert(rate_is_stable(44100, 1000, &cr, &cs) == 0 && cr == 44100 && cs == 1000);
+            assert(rate_is_stable(44100, 2499, &cr, &cs) == 0);
+            assert(rate_is_stable(48000, 2500, &cr, &cs) == 0 && cr == 48000 && cs == 2500);   /* rate flip resets timer */
+            assert(rate_is_stable(48000, 3999, &cr, &cs) == 0);
+            assert(rate_is_stable(48000, 4000, &cr, &cs) == 1);   /* stable >= 1500 ms */
+            assert(rate_is_stable(0, 4100, &cr, &cs) == 0 && cr == 0 && cs == 0);   /* idle resets */
+            assert(rate_is_stable(48000, 4200, &cr, &cs) == 0);
+        }
     }
 
     char rm[120]; snprintf(rm, sizeof rm, "rm -rf %s", lamp_dir); assert(!system(rm));

@@ -56,12 +56,14 @@
 #include <pthread.h>
 #include <tinyalsa/asoundlib.h>
 
-#define VERSION "0.9.2"
+#define VERSION "0.9.3"
 #define BOOT_SETTLE_SEC 35
 #define WAKE_SETTLE_MS 12000
 #define LOOPBACK_DRAIN_MS 6000
+#define RATE_STABLE_MS 1500
 static int wake_settle_ms = WAKE_SETTLE_MS;
 static int loopback_drain_ms = LOOPBACK_DRAIN_MS;
+static int rate_stable_ms = RATE_STABLE_MS;
 #define MAX_RATE 48000
 static int rate = MAX_RATE;   /* the capture side only runs at the rate playback is using */
 #define SOURCE_START_MS 2000  /* Android-mixer audio must last this long: it also carries short system sounds */
@@ -107,6 +109,7 @@ static const char *legacy_vault_dir = "/data/hmgapi/persist/light-vibes";
 static const char *legacy_app_files = "/data/data/dev.lemoyne.synesthesia/files";
 static const char *vehicle_sock_name = "hmgapi-vehicle";
 static const char *uptime_path = "/proc/uptime";
+static const char *eq_hold_pid_path = "/dev/eqengine/hold/pid";
 
 /* ---------- config ---------- */
 static const char *log_path = "/data/hmgapi/logs/synesthesia/synesthesiad.log";
@@ -1441,9 +1444,15 @@ static int set_loopback(int on) {
     else if (mixer_ctl_get_type(c) != MIXER_CTL_TYPE_BOOL) say("mixer control \"%s\" is not a switch — refusing", C.loop_ctl);
     else if (strstr(C.loop_ctl, "Tx to Rx") == NULL) say("loopback_control must be a \"Tx to Rx\" switch — refusing");
     else {
-        r = mixer_ctl_set_value(c, 0, on ? 1 : 0);
-        int back = mixer_ctl_get_value(c, 0);
-        say("loopback \"%s\" -> %d (%s, reads back %d)", C.loop_ctl, on, r ? "FAILED" : "ok", back);
+        int want = on ? 1 : 0;
+        int cur = mixer_ctl_get_value(c, 0);
+        if (cur == want) {
+            r = 0;
+        } else {
+            r = mixer_ctl_set_value(c, 0, want);
+            int back = mixer_ctl_get_value(c, 0);
+            say("loopback \"%s\" -> %d (%s, reads back %d)", C.loop_ctl, want, r ? "FAILED" : "ok", back);
+        }
     }
     mixer_close(m);
     return r;
@@ -3790,6 +3799,32 @@ static int dormant_should_release_loopback(int tapped, int playing_rate, long lo
     if (!playing_rate) return 1;
     return (dormant_since > 0 && now - dormant_since >= loopback_drain_ms) ? 1 : 0;
 }
+/* Returns 1 while EQ Engine's 48 kHz Hold helper owns pcm2p during a sample-rate switch. */
+static int eq_engine_hold_active(void) {
+    if (!eq_hold_pid_path || !eq_hold_pid_path[0]) return 0;
+    FILE *f = fopen(eq_hold_pid_path, "r");
+    if (!f) return 0;
+    long pid = 0;
+    int ok = (fscanf(f, "%ld", &pid) == 1 && pid > 1);
+    fclose(f);
+    if (!ok) return 0;
+    return (kill((pid_t)pid, 0) == 0 || errno == EPERM) ? 1 : 0;
+}
+/* Require playback sample rate to hold steady for rate_stable_ms before opening duplex capture
+   so a transient 44.1 -> 48 kHz transition during EQ Engine startup doesn't get pinned. */
+static int rate_is_stable(int playing_rate, long long now, int *cand_rate, long long *cand_since) {
+    if (playing_rate <= 0) {
+        *cand_rate = 0;
+        *cand_since = 0;
+        return 0;
+    }
+    if (*cand_rate != playing_rate) {
+        *cand_rate = playing_rate;
+        *cand_since = now;
+        return rate_stable_ms <= 0 ? 1 : 0;
+    }
+    return (rate_stable_ms <= 0 || (now - *cand_since) >= rate_stable_ms) ? 1 : 0;
+}
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3887,10 +3922,19 @@ int main(int argc, char **argv) {
             if (stop_flag) { say("stopped during boot settle"); return 0; }
         }
     }
-    startup_restore();
-    if (C.enabled) original_record(); else original_restore();
-    int was_enabled = C.enabled, was_dormant = 0, was_blocked = 0;
-    long long wake_settle_until = 0, dormant_since = 0;
+    poll_cabin_state();
+    int startup_done = 0;
+    int was_enabled = C.enabled, was_dormant = cabin_dormant ? 1 : 0, was_blocked = 0, was_eq_hold = 0;
+    if (!cabin_dormant) {
+        startup_restore();
+        if (C.enabled) original_record(); else original_restore();
+        startup_done = 1;
+    } else {
+        say("car is in parked standby at startup — deferring lamp restore and helper until wake");
+    }
+    long long wake_settle_until = 0, dormant_since = cabin_dormant ? now_ms() : 0;
+    int cand_rate = 0;
+    long long cand_since = 0;
 
     short *buf = malloc(sizeof(short) * PERIOD * CH);
     int lights_active = 0;
@@ -3925,13 +3969,11 @@ int main(int argc, char **argv) {
         if (lights_active && (!C.enabled || (!gauge_mode() && strcmp(C.mode, "nightdrive")))) {   /* left speed, power, efficiency or nightdrive mode */
             restore_base(); lights_active = 0; base.valid = 0;
         }
-        if (C.enabled != was_enabled) {
-            was_enabled = C.enabled;
-            if (C.enabled) original_record(); else original_restore();
-        }
         poll_cabin_state();
         if (cabin_dormant) {
             wake_settle_until = 0;
+            cand_rate = 0; cand_since = 0;
+            was_eq_hold = 0;
             if (!dormant_since) dormant_since = now_outer;
             if (lights_active) { restore_base(); lights_active = 0; base.valid = 0; }
             history_stop();
@@ -3946,6 +3988,7 @@ int main(int argc, char **argv) {
         dormant_since = 0;
         if (was_dormant) {
             was_dormant = 0;
+            cand_rate = 0; cand_since = 0;
             if (wake_settle_ms > 0) {
                 wake_settle_until = now_outer + wake_settle_ms;
                 say("car woke from parked standby — waiting %ds for audio and projection startup", (wake_settle_ms + 999) / 1000);
@@ -3956,32 +3999,57 @@ int main(int argc, char **argv) {
         if (ambient_blocked()) {
             if (lights_active) { restore_base(); lights_active = 0; base.valid = 0; }
             if (tapped) { set_loopback(0); tapped = 0; }
+            cand_rate = 0; cand_since = 0;
             if (!was_blocked) { was_blocked = 1; say("mod ambient light control is blocked in HMG-API settings — standing by"); }
             usleep(500 * 1000); continue;
         }
         if (was_blocked) { was_blocked = 0; say("mod ambient light control unblocked in HMG-API settings"); }
+        if (wake_settle_pending(now_outer, &wake_settle_until)) {
+            cand_rate = 0; cand_since = 0;
+            usleep(250 * 1000); continue;
+        }
+        if (!startup_done) {
+            startup_restore();
+            if (C.enabled) original_record(); else original_restore();
+            was_enabled = C.enabled;
+            startup_done = 1;
+        } else if (C.enabled != was_enabled) {
+            was_enabled = C.enabled;
+            if (C.enabled) original_record(); else original_restore();
+        }
         if (!C.enabled) {
             if (tapped) { set_loopback(0); tapped = 0; say("switched off in settings"); }
+            cand_rate = 0; cand_since = 0;
             usleep(500 * 1000); continue;
-        }
-        if (wake_settle_pending(now_outer, &wake_settle_until)) {
-            usleep(250 * 1000); continue;
         }
         if (gauge_mode()) {
             if (tapped) { set_loopback(0); tapped = 0; }
+            cand_rate = 0; cand_since = 0;
             char want[32]; snprintf(want, sizeof want, "%s/%s", C.mode, C.eff_source);
             if (strcmp(gd_mode, want)) { snprintf(gd_mode, sizeof gd_mode, "%s", want); gd.have = 0; gd.sent = -1; gd.last_sent = 0; pw_n = 0; }
             energy_scale = clampi(cfg_int("trip_scale", TRIP_SCALE_DEFAULT), 10, 1000);
             gauge_step(&gd, &lights_active);
             usleep((!strcmp(C.mode, "speed") ? SPEED_POLL_MS : !strcmp(C.mode, "power") ? ENERGY_TICK_MS : GAUGE_POLL_MS) * 1000); continue;
         }
+        if (eq_engine_hold_active()) {
+            if (!was_eq_hold) {
+                was_eq_hold = 1;
+                say("EQ Engine 48 kHz hold active — deferring loopback/capture until switch finishes");
+            }
+            cand_rate = 0; cand_since = 0;
+            usleep(200 * 1000); continue;
+        }
+        if (was_eq_hold) {
+            was_eq_hold = 0;
+            say("EQ Engine hold cleared — resuming audio monitoring");
+        }
         if (!tapped) {
             if (set_loopback(1)) { say("cannot enable loopback; exiting"); return 1; }
             tapped = 1;
         }
         int playing = music_rate();
-        if (!playing) {
-            if (!strcmp(C.mode, "nightdrive")) {
+        if (!rate_is_stable(playing, now_outer, &cand_rate, &cand_since)) {
+            if (!playing && !strcmp(C.mode, "nightdrive")) {
                 char want[32]; snprintf(want, sizeof want, "nightdrive/%s", C.nd_source);
                 if (strcmp(gd_mode, want)) { snprintf(gd_mode, sizeof gd_mode, "%s", want); gd.sent = -1; gd.last_sent = 0; gd.bright[0] = 0; }
                 nightdrive_idle_step(&gd, &lights_active);
@@ -3997,6 +4065,7 @@ int main(int argc, char **argv) {
         if (!pcm || !pcm_is_ready(pcm)) {
             say("capture open failed: %s", pcm ? pcm_get_error(pcm) : "?");
             if (pcm) pcm_close(pcm);
+            cand_rate = 0; cand_since = 0;
             sleep(2); continue;
         }
         set_loopback(1);                          /* the driver may reset it when streams reopen */
@@ -4016,9 +4085,13 @@ int main(int argc, char **argv) {
         if (tune.req_sec > 0 && !tune.active) tune_start(rate);
         while (!stop_flag) {
             long long t = now_ms() - t0;
-            if (t - last_check >= 80) {           /* Siri / call / source change: let go fast */
+            if (t - last_check >= 80) {           /* Siri / call / source change / EQ Engine hold: let go fast */
                 last_check = t;
-                if (music_rate() != rate) { say("playback stopped or changed rate — releasing capture"); break; }
+                if (music_rate() != rate || eq_engine_hold_active()) {
+                    cand_rate = 0; cand_since = 0;
+                    say("playback stopped, changed rate, or EQ Engine hold active — releasing capture");
+                    break;
+                }
             }
             if (t - last_cfg >= 150 || t < last_cfg) {   /* live settings: a colour picked mid-song shows at once */
                 last_cfg = t;
