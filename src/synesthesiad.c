@@ -56,14 +56,17 @@
 #include <pthread.h>
 #include <tinyalsa/asoundlib.h>
 
-#define VERSION "0.9.3"
+#define VERSION "0.9.4"
 #define BOOT_SETTLE_SEC 35
 #define WAKE_SETTLE_MS 12000
 #define LOOPBACK_DRAIN_MS 6000
 #define RATE_STABLE_MS 1500
+#define BASE_REREAD_COOLDOWN_MS 3000
 static int wake_settle_ms = WAKE_SETTLE_MS;
 static int loopback_drain_ms = LOOPBACK_DRAIN_MS;
 static int rate_stable_ms = RATE_STABLE_MS;
+static int base_reread_cooldown_ms = BASE_REREAD_COOLDOWN_MS;
+static long long base_restored_ms;
 #define MAX_RATE 48000
 static int rate = MAX_RATE;   /* the capture side only runs at the rate playback is using */
 #define SOURCE_START_MS 2000  /* Android-mixer audio must last this long: it also carries short system sounds */
@@ -1173,6 +1176,11 @@ static void snapshot_base(void) {
     if (have && s[5]) {
         base_from(s);
         say("using the saved colour rgb %d %d %d, brightness raw %d: the lamp may still show one of ours", base.r, base.g, base.b, base.bright_raw);
+    } else if (have && !s[5] && base_restored_ms > 0 && base_reread_cooldown_ms > 0 && now_ms() - base_restored_ms < base_reread_cooldown_ms) {
+        /* MICOM commits apply_base() asynchronously (~100-500 ms). A same-second music quiet -> music started
+           bounce would otherwise read back our previous beat colour and permanently overwrite user_light. */
+        base_from(s);
+        say("reusing recently restored user settings: rgb %d %d %d, brightness raw %d, drive-mode colour %d", base.r, base.g, base.b, base.bright_raw, base.drive_mode);
     } else {
         int pre[6];
         if (!lamp_stamp[0]) lamp_last_status(pre);   /* seed pre-existing boot timestamp so read_lamp awaits the fresh reply */
@@ -1279,6 +1287,7 @@ static void restore_base(void) {
     if (!base.valid) return;
     apply_base();
     if (!C.dry) saved_write(0);
+    base_restored_ms = now_ms();
     say("restored user colour %d %d %d, brightness raw %d, drive-mode colour %d", base.r, base.g, base.b, base.bright_raw, base.drive_mode);
 }
 

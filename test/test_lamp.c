@@ -1345,6 +1345,58 @@ int main(void) {
             assert(rate_is_stable(0, 4100, &cr, &cs) == 0 && cr == 0 && cs == 0);   /* idle resets */
             assert(rate_is_stable(48000, 4200, &cr, &cs) == 0);
         }
+        {   /* 9i. v0.9.4 base-color reread cooldown prevents stale Drift beat color from overwriting user_light */
+            char saved_p[240], state_p[240], log_p[240];
+            snprintf(saved_p, sizeof saved_p, "%s/user_light_9i", lamp_dir);
+            snprintf(state_p, sizeof state_p, "%s/state", lamp_dir);
+            snprintf(log_p, sizeof log_p, "%s/log", lamp_dir);
+            const char *prev_saved = light_state_path;
+            int prev_dry = C.dry;
+            C.dry = 0;
+            snprintf(C.service_bin, sizeof C.service_bin, "%s/service", lamp_dir);
+            snprintf(C.logcat_bin, sizeof C.logcat_bin, "%s/logcat", lamp_dir);
+            helper_stop(); helper_failed = 1;
+            setenv("LAMP_MODE", "ok", 1);
+            light_state_path = saved_p;
+            base_restored_ms = 0;
+            base_reread_cooldown_ms = BASE_REREAD_COOLDOWN_MS;
+            assert(base_reread_cooldown_ms == 3000);
+
+            /* Pretend user's real ambient color is 443 271 492, bright 5, drive_mode 1, dim 2 */
+            int u[7] = {443, 271, 492, 5, 1, 0, 2};
+            base_from(u);
+            take_over_lamp();
+            /* Now music goes quiet -> restore_base() writes user_light (dirty=0) and sets base_restored_ms */
+            restore_base();
+            base.valid = 0;
+            assert(base_restored_ms > 0);
+
+            /* Simulate MICOM not having settled yet: lamp still reports an in-flight Drift color 255 0 195, bright 2 */
+            write_file(state_p, "r=255 g=0 b=195 br=2 dm=1 dim=2\n");
+            write_file(log_p, "");
+            lamp_stamp[0] = 0;
+            /* Immediate bounce (< 3000 ms): snapshot_base() must reuse restored 443 271 492, bright 5 without corrupting user_light */
+            snapshot_base();
+            assert(base.valid == 1);
+            assert(base.r == 443 && base.g == 271 && base.b == 492 && base.bright_raw == 5 && base.drive_mode == 1);
+            int chk_s[7];
+            assert(saved_load(chk_s) && chk_s[0] == 443 && chk_s[1] == 271 && chk_s[2] == 492 && chk_s[3] == 5 && chk_s[5] == 0);
+
+            /* After cooldown expires (> 3000 ms), user could legitimately have changed Settings: snapshot_base() reads lamp again */
+            base_restored_ms = now_ms() - (BASE_REREAD_COOLDOWN_MS + 100);
+            base.valid = 0;
+            lamp_stamp[0] = 0;
+            write_file(state_p, "r=256 g=512 b=768 br=7 dm=1 dim=2\n");
+            write_file(log_p, "");
+            snapshot_base();
+            assert(base.valid == 1);
+            assert(base.r == 256 && base.g == 512 && base.b == 768 && base.bright_raw == 7 && base.drive_mode == 1);
+
+            remove(saved_p);
+            base_restored_ms = 0;
+            C.dry = prev_dry;
+            light_state_path = prev_saved;
+        }
     }
 
     char rm[120]; snprintf(rm, sizeof rm, "rm -rf %s", lamp_dir); assert(!system(rm));

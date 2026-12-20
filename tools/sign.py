@@ -132,7 +132,8 @@ if [ -d "${{ROOT:-}}/data/hmgapi/mods/light-vibes" ]; then
         "$H" ping >/dev/null 2>&1 || "$H" daemon >/dev/null 2>&1
         "$H" engine remove light-vibes --from-nemesis >/dev/null 2>&1 || true
     fi
-    rm -rf "${{ROOT:-}}/data/nemesis/apps/hmgapi.light-vibes" 2>/dev/null
+    # Keep /data/nemesis/apps/hmgapi.light-vibes intact during nemesis install so
+    # NemesisSync can cleanly run `nemesis uninstall hmgapi.light-vibes` after this job finishes.
     if [ "$(getprop sys.boot_completed)" = 1 ]; then
         pm uninstall lightvibes.app >/dev/null 2>&1 || true
     fi
