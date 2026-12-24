@@ -1,11 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.lemoyne.synesthesia" android:versionCode="94" android:versionName="0.9.4">
+    package="dev.lemoyne.synesthesia" android:versionCode="100" android:versionName="1.0.0">
     <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="19"/>
     <!-- this head unit's Activity.finish() (so the back button too) checks it: without it the app crashes -->
     <uses-permission android:name="android.permission.GET_TASKS"/>
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
     <application android:label="Synesthesia" android:icon="@drawable/ic_app"
         android:theme="@android:style/Theme.Holo.NoActionBar" android:allowBackup="false">
         <!-- newer Android (the emulator) squeezes old apps without this; the car ignores it -->

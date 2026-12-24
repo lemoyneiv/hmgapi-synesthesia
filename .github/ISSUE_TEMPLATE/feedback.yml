@@ -1,5 +1,5 @@
 name: Feedback or idea
-description: Something you'd like added or changed. The Feedback page in the app fills in the version box.
+description: Something you'd like added or changed in Synesthesia.
 labels: [enhancement]
 body:
   - type: textarea
@@ -18,5 +18,5 @@ body:
     id: about
     attributes:
       label: App and head unit
-      description: Filled in by the code in the app. No code? Say which version of Synesthesia you have.
+      description: Which version of Synesthesia and HMG-API you have.
       render: text

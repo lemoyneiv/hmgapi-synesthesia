@@ -639,21 +639,27 @@ public class MainActivity extends Activity {
         logoIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int logoRes = getResources().getIdentifier("ic_app", "drawable", getPackageName());
         if (logoRes != 0) logoIcon.setImageResource(logoRes);
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(20), dp(20));
         iconLp.rightMargin = dp(5);
         logoHeader.addView(logoIcon, iconLp);
 
-        final TextView title = text("Synesthesia", 16.5f, ACCENT);
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView title = text("Synesthesia", 16f, ACCENT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        logoHeader.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        logoHeader.setClickable(true);
-        logoHeader.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                ScreenshotHelper.capture(MainActivity.this, title, null);
-            }
-        });
+        titleCol.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView author = text("by lemoyneiv", 10.5f, MUTED);
+        author.setSingleLine(true);
+        author.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams authorLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        authorLp.topMargin = dp(-2);
+        titleCol.addView(author, authorLp);
+
+        logoHeader.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         head.addView(logoHeader, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         masterSwitch = new Widgets.M3Switch(this, !"0".equals(readFirstLine(new File(settingsDir, "enabled"))),
@@ -993,10 +999,20 @@ public class MainActivity extends Activity {
         LinearLayout foot = new LinearLayout(this);
         foot.setGravity(Gravity.CENTER_VERTICAL);
         foot.setPadding(0, dp(10), 0, 0);
-        TextView credit = text("Synesthesia v0.9.0 · lemoyneiv & Kyle (dibble9012)", 11.5f, MUTED);
+
+        LinearLayout creditCol = new LinearLayout(this);
+        creditCol.setOrientation(LinearLayout.VERTICAL);
+        creditCol.setPadding(0, 0, dp(10), 0);
+        TextView credit = text("Synesthesia v" + appVersion() + " · by lemoyneiv", 12f, TEXT);
         credit.setSingleLine(true);
         credit.setEllipsize(TextUtils.TruncateAt.END);
-        foot.addView(credit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        creditCol.addView(credit);
+        TextView forkCredit = text("Forked from Light Vibes by Kyle (dibble9012)", 11f, MUTED);
+        forkCredit.setSingleLine(true);
+        forkCredit.setEllipsize(TextUtils.TruncateAt.END);
+        creditCol.addView(forkCredit);
+        foot.addView(creditCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
         TextView close = pillButton("Close", 2, 14.5f, new View.OnClickListener() {
             @Override public void onClick(View v) { dlg.dismiss(); }
         });
@@ -1005,6 +1021,14 @@ public class MainActivity extends Activity {
 
         dlg.setContentView(card, new ViewGroup.LayoutParams(dp(480), ViewGroup.LayoutParams.WRAP_CONTENT));
         dlg.show();
+    }
+
+    private String appVersion() {
+        try {
+            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (v != null && v.length() > 0) return v;
+        } catch (Exception ignored) { }
+        return "1.0.0";
     }
 
     private View menuItemRow(String title, String sub, View.OnClickListener click) {

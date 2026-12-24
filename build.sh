@@ -85,8 +85,8 @@ echo "== mod"
 M=build/mod
 rm -rf $M
 mkdir -p $M/app $M/defaults
-cp mod/mod.json mod/lights.sh mod/open.sh mod/screenshot.sh build/synesthesiad $M/
-chmod 755 $M/lights.sh $M/open.sh $M/screenshot.sh
+cp mod/mod.json mod/lights.sh mod/open.sh build/synesthesiad $M/
+chmod 755 $M/lights.sh $M/open.sh
 cp $A/Synesthesia.apk $M/app/
 python3 tools/make_icons.py $M/icons
 # defaults until the app has been opened: the Prism preset (presets/synesthesia.conf), one value per file
@@ -108,12 +108,8 @@ if [ "${1:-}" = test ]; then
     fi
     build/test_lamp
     mkdir -p build/rt
-    javac --release 8 -nowarn -Xlint:-options -cp "$ANDROID_JAR" -d build/rt \
-        app/src/dev/lemoyne/synesthesia/Ui.java \
-        app/src/dev/lemoyne/synesthesia/ScreenshotHelper.java \
-        app/src/dev/lemoyne/synesthesia/Report.java \
-        test/ReportTest.java
-    java -cp "build/rt:$ANDROID_JAR" dev.lemoyne.synesthesia.ReportTest
+    javac --release 8 -nowarn -Xlint:-options -d build/rt app/src/dev/lemoyne/synesthesia/Report.java test/ReportTest.java
+    java -cp build/rt dev.lemoyne.synesthesia.ReportTest
     [ -f build/song.raw ] || python3 test/make_test_audio.py build/song.raw
     beats=$(build/synesthesiad-host --analyze build/song.raw | grep -c BEAT || true)
     echo "beat mode: $beats beats detected (expect ~24)"

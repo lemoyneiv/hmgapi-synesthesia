@@ -10,9 +10,26 @@ if [ -f "$MOD/open.sh" ] && [ -d "${NEM%/*}" ]; then
 fi
 chmod 755 "$MOD/synesthesiad"
 
+# Read the installed mod version dynamically from mod.json (pure sh, no sed/head needed on KitKat)
+VER=""
+if [ -f "$MOD/mod.json" ]; then
+    while IFS= read -r _l; do
+        case "$_l" in
+            *'"version"'*)
+                _v=${_l#*'"version"'}
+                _v=${_v#*:}
+                _v=${_v#*\"}
+                VER=${_v%%\"*}
+                break
+                ;;
+        esac
+    done < "$MOD/mod.json"
+fi
+[ -n "$VER" ] || VER=1.0.0
+
 # One-time APK verification & legacy Light Vibes cleanup (waits until boot audio and projection
-# apps have settled; zero overhead on normal boots once .apk-0.9.0 is written and light-vibes is gone).
-if [ ! -f "$MOD/.apk-0.9.0" ] || [ -d /data/hmgapi/mods/light-vibes ]; then
+# apps have settled; zero overhead on normal boots once .apk-$VER is written and light-vibes is gone).
+if [ ! -f "$MOD/.apk-$VER" ] || [ -d /data/hmgapi/mods/light-vibes ]; then
     "$MOD/synesthesiad" --vault-save >/dev/null 2>&1
     (
         A=$MOD/app/Synesthesia.apk
@@ -35,9 +52,10 @@ if [ ! -f "$MOD/.apk-0.9.0" ] || [ -d /data/hmgapi/mods/light-vibes ]; then
             rm -rf /data/nemesis/apps/hmgapi.light-vibes 2>/dev/null
             pm uninstall lightvibes.app >/dev/null 2>&1
         fi
-        if dumpsys package dev.lemoyne.synesthesia 2>/dev/null | grep -q "versionName=0.9.0"; then
+        if dumpsys package dev.lemoyne.synesthesia 2>/dev/null | grep -q "versionName=$VER"; then
             "$MOD/synesthesiad" --vault-restore >/dev/null 2>&1
-            echo 0.9.0 > "$MOD/.apk-0.9.0" 2>/dev/null
+            rm -f "$MOD"/.apk-* 2>/dev/null
+            echo "$VER" > "$MOD/.apk-$VER" 2>/dev/null
             exit 0
         fi
         [ -f "$A" ] || exit 0
@@ -53,7 +71,8 @@ if [ ! -f "$MOD/.apk-0.9.0" ] || [ -d /data/hmgapi/mods/light-vibes ]; then
         case "$r" in
             *Success*)
                 "$MOD/synesthesiad" --vault-restore >/dev/null 2>&1
-                echo 0.9.0 > "$MOD/.apk-0.9.0" 2>/dev/null
+                rm -f "$MOD"/.apk-* 2>/dev/null
+                echo "$VER" > "$MOD/.apk-$VER" 2>/dev/null
                 ;;
             *INCONSISTENT_CERTIFICATES*|*UPDATE_INCOMPATIBLE*|*SIGNATURE*)
                 "$MOD/synesthesiad" --vault-save >/dev/null 2>&1
@@ -62,7 +81,7 @@ if [ ! -f "$MOD/.apk-0.9.0" ] || [ -d /data/hmgapi/mods/light-vibes ]; then
                 r2=$(pm install -r "$PUB" 2>&1)
                 setprop sys.boot_completed 1
                 "$MOD/synesthesiad" --vault-restore >/dev/null 2>&1
-                case "$r2" in *Success*) echo 0.9.0 > "$MOD/.apk-0.9.0" 2>/dev/null ;; esac
+                case "$r2" in *Success*) rm -f "$MOD"/.apk-* 2>/dev/null; echo "$VER" > "$MOD/.apk-$VER" 2>/dev/null ;; esac
                 ;;
         esac
         rm -f "$PUB"

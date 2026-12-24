@@ -1,12 +1,12 @@
 name: Problem with the lights
-description: Colours or brightness not changing, or anything else not working. The Report a problem page in the app fills in the first box.
+description: Colours or brightness not changing, or anything else not working. Run LED testing & color capture from the ⋮ menu in the app while parked with a USB stick inserted.
 labels: [bug]
 body:
   - type: textarea
     id: summary
     attributes:
-      label: Report from the app
-      description: Scan the code on the Report a problem page and this fills in by itself. No code? Say which version of Synesthesia and HMG-API you have.
+      label: Synesthesia & HMG-API versions
+      description: Say which version of Synesthesia and HMG-API you have, or paste the summary from your USB diagnostic report (`Synesthesia reports/synesthesia-report-*.txt`).
       render: text
     validations:
       required: true

@@ -8,24 +8,62 @@ stops, or Siri, Google Assistant or a phone call comes in, your own colour and b
 
 What's new in each version is in the [changelog](CHANGELOG.md).
 
-**[Download the latest release](https://github.com/lemoyneiv/hmgapi-synesthesia/releases)**
+**[Screenshots](#screenshots)** · **[Install](#install)** · **[Download the latest release](https://github.com/lemoyneiv/hmgapi-synesthesia/releases)**
 
-Supports Hyundai and Kia Gen5W head units (including Hyundai Ioniq 5, Hyundai Ioniq 6, Kia EV6 and Kia Niro EV). Synesthesia detects
+Supports Hyundai and Kia Gen5W head units (including Hyundai Ioniq 5, Hyundai Ioniq 6, Kia EV6 and Kia Niro EV) on **HMG-API 1.1.x (`>= 1.1.0`) and 2.0.x**. Synesthesia detects
 the car and uses its own factory ambient colours (64 custom wheel colours on Kia; 64 custom wheel colours plus all 10 official `0x01xx` mood-theme stock colours—including Healing Forest emerald green, Mindful Teal, Ocean Blue, Marigold Gold, Vivid Orchid and Dream Purple—on Hyundai).
+
+## Screenshots
+
+### Music & Hybrid Modes
+
+*Prism — continuous log-frequency pitch-to-color wheel with live rotation:*
+
+![Prism mode](docs/screenshots/01_prism.png)
+
+*Phase Drift & Phase Pulse — tempo-synced curated mood palettes (Forest & Aurora, Cyberpunk, Sunset, Ocean Deep, Full Wheel):*
+
+![Phase Drift mode](docs/screenshots/02_phase_drift.png)
+
+*Duet — Melody Bed paired with 180° complementary Beat Accent and full Hyundai `0x01xx` stock + 64-color wheel swatches:*
+
+![Duet mode](docs/screenshots/03_duet.png)
+
+*Ember — thermal beat & snare/clap spark gradients (Fire, Plasma, Aurora):*
+
+![Ember mode](docs/screenshots/04_ember.png)
+
+*Night Drive — EV Motor Power & Regen (or Vehicle Speed) color fused with beat-pulsed music brightness:*
+
+![Night Drive mode](docs/screenshots/05_night_drive.png)
+
+*Spectrum (Lively) — customizable multi-band frequency color mapping with split/remove band controls:*
+
+![Spectrum mode](docs/screenshots/06_spectrum.png)
+
+### Brightness & Live Tuning
+
+*Brightness tab — Follow music / Fixed level, Loudness / Beat pulse / Flash on beat envelope, 0–10 brightness range, and Dimmed in Dark:*
+
+![Brightness controls](docs/screenshots/07_brightness.png)
+
+*Tuning tab — live BPM & beat peak meter, minimum dwell down to 20 ms, Auto BPM / Manual tempo sync, and sensitivity tuning:*
+
+![Tuning and live BPM meter](docs/screenshots/08_tuning.png)
 
 ## Install
 
-You need HMG-API 1.1.0 or later on the car first. Both methods use a USB flash drive. Download
+You need **HMG-API 1.1.0 or later** (compatible with both **1.1.x** and **2.0.x**) on the car first. Download
 the file for your method from the
 [releases page](https://github.com/lemoyneiv/hmgapi-synesthesia/releases), listed under **Assets**.
 
-ADB over USB has to be off, or the port can't read the drive.
+ADB over USB has to be off when installing from a flash drive, or the port can't read the drive.
 
 ### With the HMG-API app
 
-1. Download `synesthesia-v0.9.0-hmgapi-usb.zip`.
+1. Download `synesthesia-v1.0.0-hmgapi-usb.zip`.
 2. Unzip it onto the top level of a FAT32 flash drive, so the drive has
-   `HMGAPI/updates/synesthesia-v0.9.0.zip`.
+   `HMGAPI/updates/synesthesia-v1.0.0.zip`.
 3. Plug the drive into the car and install the mod from the updates page in the HMG-API app.
 4. Tap **Apply changes** in the app, then **Restart unit**. The **Synesthesia** tile appears on the
    home screen after the restart.
@@ -34,7 +72,7 @@ To remove the mod, use the HMG-API app.
 
 ### With NEMESIS
 
-1. Download `synesthesia-v0.9.0-nemesis-usb.zip`.
+1. Download `synesthesia-v1.0.0-nemesis-usb.zip`.
 2. Unzip it onto the top level of a FAT32 or exFAT flash drive, so the drive has `NEMESIS.data`
    and the `packages` folder at its top level. Keep only one NEMESIS package on the drive.
 3. Once Android is up, plug the drive into the car and confirm the install of "Synesthesia".
@@ -154,7 +192,7 @@ Tried on the car (Hyundai Ioniq 5 & Kia EV6):
 - Apple CarPlay, Android Auto, Bluetooth, USB and Sounds of Nature across Prism, Phase Pulse, Phase Drift, Duet, Ember, Night Drive, Spectrum, Beat and Pulse, presets and colours, and the live meter
 - Hyundai Ioniq 5 custom 64-colour wheel plus all 10 official `0x01xx` mood-theme stock colours, USB diagnostic report exports, and 20-second USB audio/CSV tuning captures
 - Speed and Power while driving, and Efficiency's car average (it matches the cluster)
-- Parked & Home Wi-Fi Dark Standby release (~380 KB idle RSS) and 35-second cold-boot audio settle grace
+- Parked & Home Wi-Fi Dark Standby release (~380 KB idle RSS), cold-boot/warm-wake audio settle grace, and seamless EQ Engine 48 kHz handoff
 - Pulse's Drive Mode and Set as ambient light color, and putting your settings back when Synesthesia stops
 - Adding and removing bands, and making and deleting presets
 
@@ -170,7 +208,7 @@ Open **⋮ > LED testing & color capture** at the top of the left preset rail wh
 
 - **Audio tap.** CarPlay, Android Auto, Bluetooth, USB and the head unit's own audio play out on ALSA `card0` device 2 (`I2S_3`),
   at 48 kHz and 44.1 kHz. The I2S controller's mixer switch `Device2 Tx to Rx Internal Loopback Mode`
-  copies the outgoing audio into the same link's capture side, `pcmC0D2c`. After a 35-second cold-boot settle grace, the service switches it
+  copies the outgoing audio into the same link's capture side, `pcmC0D2c`. After a cold-boot / warm-wake settle grace (and deferring cleanly whenever EQ Engine holds `pcm2p` during a 48 kHz switch), the service switches it
   on and reads it. What you hear is unchanged, and nothing is recorded or saved unless you tap
   **Record 20s clip to USB** on the Tuning tab.
 - **Hands off Siri, Assistant and calls.** They record from `pcmC0D0c` and switch the playback side to a lower
@@ -207,8 +245,8 @@ package. tinyalsa is cloned into `third_party/` at a pinned commit.
 HMGAPI_DIR=../HMG-API ./build.sh
 ```
 
-This writes the release files to `dist/`: `synesthesia-v0.9.0.hmgapi.zip`, `synesthesia-v0.9.0-hmgapi-usb.zip`,
-`synesthesia-v0.9.0-nemesis-package.zip`, and `synesthesia-v0.9.0-nemesis-usb.zip`. It signs the mod with `~/.hmgapi/author.key`
+This writes the release files to `dist/`: `synesthesia-v1.0.0.hmgapi.zip`, `synesthesia-v1.0.0-hmgapi-usb.zip`,
+`synesthesia-v1.0.0-nemesis-package.zip`, and `synesthesia-v1.0.0-nemesis-usb.zip`. It signs the mod with `~/.hmgapi/author.key`
 (or a `.p12` key via `HMGAPI_KEY`) and the app with `~/.hmgapi/synesthesia-app.keystore` (falling back to `~/.hmgapi/light-vibes-app.keystore`
 if present). Updates must be signed with the same keys as the first install.
 
@@ -222,8 +260,8 @@ This builds a host binary and runs synthetic-music analysis plus `test/test_lamp
 
 ## Credits & Attribution
 
-- **[lemoyneiv](https://github.com/lemoyneiv)** — Synesthesia standalone continuation, Material 3 UI, Prism/Duet/Ember/Phase Drift/Night Drive DSP modes, Hyundai Ioniq 5/6 `0x01xx` mood palette, zero-fork Binder telemetry, parked Dark Standby, and persistent preset vault.
-- **Kyle ([dibble9012](https://github.com/dibble9012))** — Original creator of *Light Vibes* (`v0.1`–`v0.6.3`), core ALSA `pcmC0D2c` loopback architecture, beat/spectrum/speed/power/efficiency engine, and lamp diagnostic framework.
+- **[lemoyneiv](https://github.com/lemoyneiv)** — Author & maintainer of **Synesthesia** (Material 3 UI, Prism/Duet/Ember/Phase Drift/Night Drive DSP modes, Hyundai Ioniq 5/6 `0x01xx` mood palette, zero-fork Binder telemetry, parked Dark Standby, EQ Engine coordination, and persistent preset vault).
+- **Forked from *Light Vibes*** (`v0.1`–`v0.6.3`) by **Kyle ([dibble9012](https://github.com/dibble9012))** — original ALSA `pcmC0D2c` loopback architecture, beat/spectrum/speed/power/efficiency engine, and lamp diagnostic framework.
 
 ## License
 

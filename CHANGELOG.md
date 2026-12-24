@@ -1,8 +1,19 @@
 # Changelog
 
+## 1.0.0
+
+- **First standalone public release of Synesthesia (`dev.lemoyne.synesthesia`)** — compatible with both **HMG-API 1.1.x (`>= 1.1.0`)** and **2.0.x** with zero bytecode hooks.
+- **Branding & attribution polish:** added `"by lemoyneiv"` subtitle to the top-left app header (matching FitcamX and Comfort & Startup), dynamic APK version display + *Light Vibes* fork attribution in the `⋮` overflow menu, and standalone README screenshots (`docs/screenshots/`).
+- **Dynamic APK version tracking (`lights.sh` & `open.sh`):** read the installed version directly from `mod.json` using pure POSIX `sh` instead of hardcoding `0.9.0`, eliminating redundant `pm install -r` runs on upgrade and NEMESIS Manager launches.
+- **Minimal permission footprint:** removed the temporary development screenshot helper (`ScreenshotHelper`, `screenshot.sh`, and external storage permissions).
+- **EQ Engine & startup/standby audio hardening (`0.9.1`–`0.9.4`):**
+  - Added warm-wake projection settle (`12 s`), parked loopback playback drain, and dormant startup deferral so parked Dark Standby wakes stay completely silent.
+  - Added `/dev/eqengine/hold/pid` coordination and playback sample-rate stabilization so `synesthesiad` never contends with EQ Engine's 48 kHz audio switch.
+  - Added base-color reread cooldown after `restore_base()` and clean NEMESIS unlist of legacy `light-vibes` on upgrade.
+
 ## 0.9.0
 
-- **Rebranded standalone release as Synesthesia (`synesthesia` / `dev.lemoyne.synesthesia`):** moved to its own standalone HMG-API mod ID, daemon (`synesthesiad`), Android package (`dev.lemoyne.synesthesia`), and repository (`lemoyneiv/hmgapi-synesthesia`), eliminating author-key and NEMESIS Package Store collisions with upstream *Light Vibes* while preserving full AGPL-3.0 co-author credit to Kyle ([dibble9012](https://github.com/dibble9012)).
+- **Rebranded standalone release as Synesthesia (`synesthesia` / `dev.lemoyne.synesthesia`):** moved to its own standalone HMG-API mod ID, daemon (`synesthesiad`), Android package (`dev.lemoyne.synesthesia`), and repository (`lemoyneiv/hmgapi-synesthesia`), eliminating author-key and NEMESIS Package Store collisions with upstream *Light Vibes* while preserving full AGPL-3.0 fork attribution to Kyle ([dibble9012](https://github.com/dibble9012)).
 - **Renamed default pitch-to-color preset & mode to Prism:** the built-in spectral-centroid wheel mode and default preset are now displayed as **Prism** in the app (while remaining 100% backward-compatible with `mode=synesthesia` and `mode=prism` in saved presets and overrides).
 - **Automatic migration from Light Vibes:** installing Synesthesia over an existing *Light Vibes* installation (via NEMESIS USB, HMG-API Updates, or Wireless ADB) automatically imports saved custom presets, built-in overrides, hidden markers, active preset/settings, and pre-mod factory ambient lamp state (`original_light`) into `/data/hmgapi/persist/synesthesia`, and cleanly retires the legacy `light-vibes` mod, daemon, and APK.
 

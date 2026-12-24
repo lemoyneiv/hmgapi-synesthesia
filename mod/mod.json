@@ -1,9 +1,9 @@
 {
   "id": "synesthesia",
   "name": "Synesthesia",
-  "version": "0.9.4",
+  "version": "1.0.0",
   "hmgapi": ">=1.1.0",
-  "authors": ["lemoyneiv", "Kyle (dibble9012)"],
+  "authors": ["lemoyneiv"],
   "license": "AGPL-3.0",
   "repo": "https://github.com/lemoyneiv/hmgapi-synesthesia",
   "description": "Makes the cabin ambient lighting follow the music from CarPlay, Android Auto, Bluetooth, USB and head-unit audio: colour and brightness react to pitch, beats and frequency bands. No microphone, and nothing in CarPlay or Android Auto is changed. AM/FM radio and SiriusXM are not supported. Pick Prism or 12 other presets in the Synesthesia app, or have the colour follow your speed, motor power or efficiency instead. Supports Hyundai Ioniq 5, Hyundai Ioniq 6, Kia EV6, and Kia Niro EV (2023) (Gen5W).",
@@ -12,10 +12,8 @@
     { "package": "dev.lemoyne.synesthesia", "apk": "app/Synesthesia.apk" }
   ],
   "services": [
-    { "name": "lights", "script": "lights.sh", "user": "root", "restart": true, "start": "android" },
-    { "name": "screenshot", "script": "screenshot.sh", "user": "root", "start": "manual", "restart": false }
+    { "name": "lights", "script": "lights.sh", "user": "root", "restart": true, "start": "android" }
   ],
-  "usb": ["SynesthesiaScreenshots"],
   "vehicle": { "read": ["speed", "power", "parked"] },
   "provides": {
     "launcher": [

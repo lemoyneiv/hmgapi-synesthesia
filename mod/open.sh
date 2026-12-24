@@ -5,7 +5,22 @@
 MOD=${ROOT:-}/data/hmgapi/mods/synesthesia
 say() { echo "Synesthesia: $1"; }
 [ "$(getprop sys.boot_completed)" = 1 ] || { say "Android isn't up yet: try again in a minute"; exit 1; }
-if ! dumpsys package dev.lemoyne.synesthesia 2>/dev/null | grep -q "versionName=0.9.0"; then
+VER=""
+if [ -f "$MOD/mod.json" ]; then
+    while IFS= read -r _l; do
+        case "$_l" in
+            *'"version"'*)
+                _v=${_l#*'"version"'}
+                _v=${_v#*:}
+                _v=${_v#*\"}
+                VER=${_v%%\"*}
+                break
+                ;;
+        esac
+    done < "$MOD/mod.json"
+fi
+[ -n "$VER" ] || VER=1.0.0
+if ! dumpsys package dev.lemoyne.synesthesia 2>/dev/null | grep -q "versionName=$VER"; then
     A=$MOD/app/Synesthesia.apk
     [ -f "$A" ] || { say "the app isn't on this unit: install Synesthesia again"; exit 1; }
     [ -x "$MOD/synesthesiad" ] && "$MOD/synesthesiad" --vault-save >/dev/null 2>&1
@@ -33,7 +48,8 @@ if ! dumpsys package dev.lemoyne.synesthesia 2>/dev/null | grep -q "versionName=
     rm -f "$PUB"
     case "$r" in
         *Success*)
-            echo 0.9.0 > "$MOD/.apk-0.9.0" 2>/dev/null
+            rm -f "$MOD"/.apk-* 2>/dev/null
+            echo "$VER" > "$MOD/.apk-$VER" 2>/dev/null
             say "installed the app"
             ;;
         *) say "the app didn't install: $r"; exit 1 ;;

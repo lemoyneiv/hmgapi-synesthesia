@@ -56,7 +56,7 @@
 #include <pthread.h>
 #include <tinyalsa/asoundlib.h>
 
-#define VERSION "0.9.4"
+#define VERSION "1.0.0"
 #define BOOT_SETTLE_SEC 35
 #define WAKE_SETTLE_MS 12000
 #define LOOPBACK_DRAIN_MS 6000
