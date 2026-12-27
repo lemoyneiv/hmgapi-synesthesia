@@ -858,6 +858,66 @@ int main(void) {
         }
         assert(fabs(asub.bpm - 115.0) < 2.5 && asub.bpm_conf > 0.35);
 
+        /* Per-bin spectral-flux Auto-BPM regression: dense 122 BPM mix with sustained chord pad, alternating kick/snare,
+           syncopated bass, and 8th-note hi-hats locks solidly at both normal and -24 dB levels, while broadband noise stays unlocked */
+        {
+            double scales[2] = { 1.0, 0.063 };
+            for (int si = 0; si < 2; si++) {
+                Ana adense; ana_init(&adense);
+                unsigned int seed = 0x12345678u;
+                double T = 60.0 / 122.0;
+                long long sidx_d = 0;
+                for (int blk = 0; blk < 900; blk++) {   /* ~9.6 s */
+                    long long t = blk * 1000LL * PERIOD / rate;
+                    for (int i = 0; i < PERIOD; i++, sidx_d++) {
+                        double ts = sidx_d / (double)rate;
+                        /* dense sustained chord pad masking coarse 160-6500 Hz band energy */
+                        double sig = 0.045 * sin(2 * M_PI * 110.0 * ts) + 0.045 * sin(2 * M_PI * 220.0 * ts)
+                                   + 0.045 * sin(2 * M_PI * 330.0 * ts) + 0.045 * sin(2 * M_PI * 554.0 * ts)
+                                   + 0.040 * sin(2 * M_PI * 880.0 * ts) + 0.035 * sin(2 * M_PI * 1320.0 * ts);
+                        double bar_t = fmod(ts, 4.0 * T);
+                        double beat_pos = bar_t / T;
+                        int beat_num = (int)beat_pos;
+                        double bph = bar_t - beat_num * T;
+                        /* kick on 1 & 3 + syncopated dotted-eighth bass accent on 2& */
+                        if ((beat_num == 0 || beat_num == 2) && bph < 0.16)
+                            sig += 0.42 * sin(2 * M_PI * 62.0 * bph) * exp(-bph * 15.0);
+                        double sph = bar_t - 1.5 * T;
+                        if (sph >= 0.0 && sph < 0.14)
+                            sig += 0.36 * sin(2 * M_PI * 75.0 * sph) * exp(-sph * 14.0);
+                        /* snare on 2 & 4 (broadband noise burst + 220 Hz body) */
+                        seed = seed * 1664525u + 1013904223u;
+                        double rnd = ((double)(int)seed / 2147483648.0);
+                        if ((beat_num == 1 || beat_num == 3) && bph < 0.12)
+                            sig += (0.24 * rnd + 0.18 * sin(2 * M_PI * 220.0 * bph)) * exp(-bph * 22.0);
+                        /* steady 8th-note hi-hat ticks */
+                        double hph = fmod(ts, 0.5 * T);
+                        if (hph < 0.035) sig += 0.08 * rnd * exp(-hph * 75.0);
+                        double v = sig * scales[si];
+                        if (v > 0.95) v = 0.95;
+                        if (v < -0.95) v = -0.95;
+                        short s16 = (short)lround(v * 24000.0);
+                        pcm_buf[i * CH] = pcm_buf[i * CH + 1] = s16;
+                    }
+                    ana_block(&adense, pcm_buf, PERIOD, t);
+                }
+                assert(fabs(adense.bpm - 122.0) < 2.5 && adense.bpm_conf > 0.60);
+            }
+            /* broadband random noise must not hallucinate BPM */
+            Ana anoise; ana_init(&anoise);
+            unsigned int nseed = 0x9e3779b9u;
+            for (int blk = 0; blk < 680; blk++) {
+                long long t = blk * 1000LL * PERIOD / rate;
+                for (int i = 0; i < PERIOD; i++) {
+                    nseed = nseed * 1664525u + 1013904223u;
+                    short s16 = (short)lround(((double)(int)nseed / 2147483648.0) * 6000.0);
+                    pcm_buf[i * CH] = pcm_buf[i * CH + 1] = s16;
+                }
+                ana_block(&anoise, pcm_buf, PERIOD, t);
+            }
+            assert(bpm_weight(&anoise) == 0.0);
+        }
+
         /* Predictive beat lead-time compensation: fires ~70 ms ahead of locked 120 BPM kicks without double-firing,
            and stops predicting cleanly if kicks drop out into a beatless breakdown */
         {

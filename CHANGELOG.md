@@ -2,6 +2,7 @@
 
 ## 1.0.1
 
+- **Per-bin spectral-flux Auto-BPM (`synesthesiad`):** replaced coarse 3-band onset summation with frequency-weighted (`k^-0.35`), slow-RMS-normalized per-bin log-spectral flux across `40–6500 Hz`, added `4×` full-bar comb reinforcement, and tuned the `1:2` octave guard—preventing sustained guitars/synths/vocals from masking snare, hi-hat, and chord transients and locking reliably onto dense or syncopated mixes across wide volume levels.
 - **Predictive beat lead-time compensation (`synesthesiad`):** when Auto BPM is locked onto active music, beat triggers now fire ~70 ms ahead of the predicted kick to offset Gen5W LIN bus and LED rise latency, gently phase-locking on each acoustic confirmation without double-firing and immediately pausing prediction on drum breakdowns or track skips.
 - **10 Hz dual-window EV power estimation (`synesthesiad`, `presets/power.conf`):** upgraded motor-Wh power calculation to per-motor change-timestamped calm (600 ms) + quick (300 ms) windows with quiet pedal-liftoff decay toward 0 kW, backed by 10 Hz (`100 ms`) 2-flag `LampHelper` Binder batching while in **Power** or **Night Drive (Power)** mode (staying 4 Hz otherwise and off while parked).
 - **Smooth dip-and-swap calm transitions (`synesthesiad`):** calm **Phase Drift** colour shifts (Fixed or Loudness brightness) now briefly dip brightness, swap RGB cleanly at the ~110 ms trough, and glide back up so distant LIN hue jumps stay smooth while beat-driven modes remain instant.

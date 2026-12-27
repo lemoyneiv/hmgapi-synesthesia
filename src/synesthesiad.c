@@ -1492,6 +1492,8 @@ static int fft_ready = 0, syn_table_rate = 0;
 static unsigned short fft_rev[NFFT];
 static float fft_wr[NFFT], fft_wi[NFFT];
 static double syn_pink[NFFT / 2], syn_oct[NFFT / 2];
+static int bpm_bin_lo = 1, bpm_bin_hi = 1;
+static float bpm_bin_w[NFFT / 2];
 
 static void ensure_dsp_tables(void) {
     if (!fft_ready) {
@@ -1518,6 +1520,19 @@ static void ensure_dsp_tables(void) {
             syn_pink[k] = pow(fk / 250.0, 0.75);
             syn_oct[k] = log2(fk / 55.0);
         }
+        bpm_bin_lo = (int)ceil(40.0 / BIN_HZ);
+        bpm_bin_hi = (int)floor(6500.0 / BIN_HZ);
+        if (bpm_bin_lo < 1) bpm_bin_lo = 1;
+        if (bpm_bin_hi >= NFFT / 2) bpm_bin_hi = NFFT / 2 - 1;
+        double wsum = 0.0;
+        for (int k = bpm_bin_lo; k <= bpm_bin_hi; k++) {
+            double w = pow((double)k * BIN_HZ, -0.35);
+            bpm_bin_w[k] = (float)w;
+            wsum += w;
+        }
+        if (wsum > 0.0) {
+            for (int k = bpm_bin_lo; k <= bpm_bin_hi; k++) bpm_bin_w[k] = (float)(bpm_bin_w[k] / wsum);
+        }
         syn_table_rate = rate;
     }
 }
@@ -1530,7 +1545,8 @@ typedef struct {
     double bp_lp1, bp_lp2;
     double beat_prev, beat_env, beat_fast, beat_slow, beat_ref_floor, beat_density, last_eb;
     int beat_armed;
-    double bpm_prev_log[3];      /* log-energy history across kick (40-160), snare/body (160-900), snap/hat (900-6500) */
+    float bpm_prev_log[NFFT / 2];/* per-bin log-magnitude history (40-6500 Hz) for spectral-flux BPM */
+    double bpm_rms_slow;         /* slow RMS normalizer so spectral flux stays volume-invariant */
     int bpm_warmup;
     float flux_hist[BPM_HIST];
     int flux_pos, flux_filled, bpm_tick;
@@ -1575,7 +1591,7 @@ static void ana_init(Ana *a) {
     a->rep_ref = 50;
 }
 
-/* Autocorrelation comb filter over ~7 s of 3-band pulse-smoothed log-spectral onset flux (65..174 BPM). */
+/* Autocorrelation comb filter over ~7 s of per-bin frequency-weighted log-spectral onset flux (65..174 BPM). */
 static void ana_update_bpm(Ana *a) {
     int N = a->flux_filled;
     if (N < 260) return;
@@ -1588,7 +1604,7 @@ static void ana_update_bpm(Ana *a) {
     mean /= N;
     double r0 = 0;
     for (int i = 0; i < N; i++) { x[i] -= (float)mean; r0 += (double)x[i] * x[i]; }
-    if (r0 / N < 8e-4) {
+    if (r0 / N < 1e-6) {
         a->bpm_conf *= 0.85;
         if (a->bpm_conf < 0.08) { a->bpm_conf = 0; a->bpm = 0; }
         return;
@@ -1598,7 +1614,7 @@ static void ana_update_bpm(Ana *a) {
     if (lag_lo < 8) lag_lo = 8;
     if (lag_hi > N / 2 - 2) lag_hi = N / 2 - 2;
     if (lag_hi <= lag_lo + 2) return;
-    int max_lag = 3 * lag_hi + 1;
+    int max_lag = 4 * lag_hi + 1;
     if (max_lag > N - 16) max_lag = N - 16;
 
     double r[BPM_HIST], score[BPM_HIST];
@@ -1610,30 +1626,35 @@ static void ana_update_bpm(Ana *a) {
     }
     int best_L = lag_lo;
     for (int L = lag_lo - 1; L <= lag_hi + 1 && L <= max_lag; L++) {
-        double c2 = (2 * L <= max_lag && r[2 * L] > 0) ? 0.42 * r[2 * L] : 0.0;
+        double c2 = (2 * L <= max_lag && r[2 * L] > 0) ? 0.55 * r[2 * L] : 0.0;
         double c3 = (3 * L <= max_lag && r[3 * L] > 0) ? 0.18 * r[3 * L] : 0.0;
+        double c4 = (4 * L <= max_lag && r[4 * L] > 0) ? 0.30 * r[4 * L] : 0.0;
         double cand = 60000.0 / (L * BLOCK_MS);
         double lp = log2(cand / 120.0) / 0.58;
         double prior = 0.84 + 0.16 * exp(-0.5 * lp * lp);
         if (a->bpm_conf >= 0.60 && a->bpm > 50.0 && fabs(cand - a->bpm) < 5.5) prior *= 1.18;
         else if (a->bpm_conf >= 0.35 && a->bpm > 50.0 && fabs(cand - a->bpm) < 5.0) prior *= 1.08;
-        score[L] = (r[L] + c2 + c3) * prior;
+        score[L] = (r[L] + c2 + c3 + c4) * prior;
         if (L >= lag_lo && L <= lag_hi && score[L] > score[best_L]) best_L = L;
     }
-    /* subharmonic guard: if 1:2 octave or 2:3 dotted-quarter lands in 96..160 BPM and is nearly as strong, prefer primary grid */
+    /* subharmonic guard: if 1:2 octave (kick/snare 2-beat cycle) or 2:3 dotted-quarter lands in 96..160 BPM, prefer primary grid */
     static const int sh_num[2] = {1, 2}, sh_den[2] = {2, 3};
+    static const double sh_min_r[2] = {0.18, 0.16}, sh_min_sc[2] = {0.52, 0.84};
     for (int si = 0; si < 2; si++) {
         int sub_L = (int)lround((double)best_L * sh_num[si] / sh_den[si]);
         if (sub_L >= lag_lo && sub_L <= lag_hi) {
             double cand_fast = 60000.0 / (sub_L * BLOCK_MS);
-            if (cand_fast >= 96.0 && cand_fast <= 160.0 && r[sub_L] >= 0.16 && score[sub_L] >= 0.84 * score[best_L]) {
+            if (cand_fast >= 96.0 && cand_fast <= 160.0 && r[sub_L] >= sh_min_r[si] && score[sub_L] >= sh_min_sc[si] * score[best_L]) {
                 best_L = sub_L;
                 break;
             }
         }
     }
-    double raw_pk = r[best_L] + ((2 * best_L <= max_lag && r[2 * best_L] > 0) ? 0.35 * r[2 * best_L] : 0.0);
-    if (r[best_L] < 0.16 || raw_pk < 0.22) {
+    double r2 = (2 * best_L <= max_lag && r[2 * best_L] > 0) ? r[2 * best_L] : 0.0;
+    double r4 = (4 * best_L <= max_lag && r[4 * best_L] > 0) ? r[4 * best_L] : 0.0;
+    double raw_pk = r[best_L] + 0.40 * r2 + 0.15 * r4;
+    int r_ok = (r[best_L] >= 0.16) || (r[best_L] >= 0.12 && r2 >= 0.32);
+    if (!r_ok || raw_pk < 0.22) {
         a->bpm_conf *= 0.82;
         if (a->bpm_conf < 0.08) { a->bpm_conf = 0; a->bpm = 0; }
         return;
@@ -1647,7 +1668,7 @@ static void ana_update_bpm(Ana *a) {
         if (delta > 0.5) delta = 0.5;
     }
     double est_bpm = 60000.0 / ((best_L + delta) * BLOCK_MS);
-    double conf = (raw_pk - 0.14) / 0.40;
+    double conf = (raw_pk - 0.14) / 0.42;
     if (conf < 0) conf = 0;
     if (conf > 1) conf = 1;
     if (a->bpm <= 0 || a->bpm_conf < 0.20 || fabs(est_bpm - a->bpm) > 12.0) a->bpm = est_bpm;
@@ -1809,22 +1830,28 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
     double flux = eb > a->beat_prev ? eb - a->beat_prev : 0.0;
     a->beat_prev = eb;
 
-    /* 3-band Hann-windowed log-spectral onset flux (kick 40-160, snare/body 160-900, snap/hat 900-6500) + ~20 ms pulse smooth */
-    double bpm_es[3] = {
-        silent_fast ? 0.0 : band_energy(a->re, a->im, 40, 160),
-        silent_fast ? 0.0 : band_energy(a->re, a->im, 160, 900),
-        silent_fast ? 0.0 : band_energy(a->re, a->im, 900, 6500)
-    };
-    static const double bpm_wts[3] = { 0.42, 0.33, 0.25 }, bpm_floors[3] = { 1e-7, 1e-8, 1e-9 };
-    double raw_on = 0;
-    for (int k = 0; k < 3; k++) {
-        double lg = log(bpm_es[k] + bpm_floors[k]);
-        double dl = a->bpm_warmup >= 3 ? lg - a->bpm_prev_log[k] : 0.0;
-        a->bpm_prev_log[k] = lg;
-        if (dl > 0.06) raw_on += bpm_wts[k] * (dl - 0.06);   /* sidelobe-immune per-band deadzone */
+    /* Per-bin frequency-weighted log-spectral onset flux (40-6500 Hz, k^-0.35 weighted, slow-RMS normalized) + ~20 ms pulse smooth:
+       per-bin half-wave rectification stops sustained guitars/synths/vocals from masking snare, hi-hat, or chord transients. */
+    double raw_on = 0.0;
+    if (!silent_fast) {
+        if (f.db > C.silence_db) {
+            if (a->bpm_rms_slow <= 1e-5) a->bpm_rms_slow = rms;
+            else a->bpm_rms_slow += (BLOCK_MS / (BLOCK_MS + 1500.0)) * (rms - a->bpm_rms_slow);
+        }
+        float rms_ref = (float)(a->bpm_rms_slow > 1e-4 ? a->bpm_rms_slow : 1e-4);
+        float scale = 80.0f / (rms_ref * (float)NWIN);
+        for (int k = bpm_bin_lo; k <= bpm_bin_hi; k++) {
+            float re_k = a->re[k], im_k = a->im[k];
+            float lg = log1pf(scale * sqrtf(re_k * re_k + im_k * im_k));
+            if (a->bpm_warmup >= 3) {
+                float dl = lg - a->bpm_prev_log[k];
+                if (dl > 0.0f) raw_on += (double)bpm_bin_w[k] * (double)dl;
+            }
+            a->bpm_prev_log[k] = lg;
+        }
     }
-    if (a->bpm_warmup < 4) a->bpm_warmup++;
     if (f.db > C.silence_db) {
+        if (a->bpm_warmup < 4) a->bpm_warmup++;
         a->quiet_ms = 0;
         a->flux_mean += (BLOCK_MS / (BLOCK_MS + 220.0)) * (raw_on - a->flux_mean);
         double on = raw_on > a->flux_mean ? raw_on - a->flux_mean : 0.0;
@@ -1836,7 +1863,8 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
     } else {
         a->quiet_ms += BLOCK_MS;
         if (a->quiet_ms >= 450.0) {   /* CarPlay / AA track-skip gap: start the next song with a clean tempo slate */
-            a->flux_pos = 0; a->flux_filled = 0; a->bpm_tick = 0;
+            a->flux_pos = 0; a->flux_filled = 0; a->bpm_tick = 0; a->bpm_warmup = 0;
+            a->bpm_rms_slow = 0.0; memset(a->bpm_prev_log, 0, sizeof a->bpm_prev_log);
             a->flux_mean = 0; a->flux_lp = 0; a->bpm = 0; a->bpm_conf = 0;
             a->bpm_anchor_ms = -100000; a->last_real_beat = -100000;
             a->pred_beat_ms = -100000; a->pred_target_ms = -100000;
