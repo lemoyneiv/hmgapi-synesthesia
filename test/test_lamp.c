@@ -746,6 +746,9 @@ int main(void) {
         assert(d.sent_level == 10);      /* held through PULSE_HOLD_MS (105 ms) so car LIN lamp completes fade-up ramp */
         for (long long tp2 = 2110; tp2 <= 2420; tp2 += 11) drive(&d, &a, fb, tp2);
         assert(d.sent_level == 1);       /* reaches floor well before next 120 BPM beat at 2500 ms */
+        fb.beat = 0; fb.onset_ratio = 3.0;
+        drive(&d, &a, fb, 2460);
+        assert(d.sent_level >= 2 && d.sent_level <= 5);   /* sub-beat ripple stays capped well below full beat peak */
 
         /* 5. Spectrum auto-adaptation + 115 ms minimum dwell:
               a quieter treble entry wins when it surges above its own baseline, while manual mode stays on bass;
@@ -818,7 +821,7 @@ int main(void) {
         assert(fabs(a90.bpm - 90.0) < 2.5 && a90.bpm_conf > 0.50);
         assert(fabs(a140.bpm - 140.0) < 2.5 && a140.bpm_conf > 0.50);
         assert(eff_flash_ms(&a90) > eff_flash_ms(&a140) && eff_flash_ms(&a140) >= 105);
-        assert(eff_min_beat_ms(&a90) > eff_min_beat_ms(&a140));
+        assert(eff_min_beat_ms(&a90) >= 460 && eff_min_beat_ms(&a140) >= 295 && eff_min_beat_ms(&a90) > eff_min_beat_ms(&a140));
         assert(eff_pulse_hold_ms(&a90) > eff_pulse_hold_ms(&a140));
         assert(eff_pulse_decay_frac(&a90) > eff_pulse_decay_frac(&a140));
         C.auto_bpm = 0;   /* manual timing override ignores locked BPM */
