@@ -919,6 +919,37 @@ int main(void) {
                 ana_block(&anoise, pcm_buf, PERIOD, t);
             }
             assert(bpm_weight(&anoise) == 0.0);
+            /* slow 0.25 Hz loudness-swelled noise must not false-lock 170 BPM at the lag_lo boundary */
+            Ana aswell; ana_init(&aswell);
+            unsigned int sseed = 0x517cc1b7u;
+            long long sidx_s = 0;
+            for (int blk = 0; blk < 900; blk++) {
+                long long t = blk * 1000LL * PERIOD / rate;
+                for (int i = 0; i < PERIOD; i++, sidx_s++) {
+                    sseed = sseed * 1664525u + 1013904223u;
+                    double ts = sidx_s / (double)rate;
+                    double env = 0.15 + 0.85 * pow(0.5 + 0.5 * sin(2 * M_PI * 0.25 * ts), 2.0);
+                    short s16 = (short)lround(((double)(int)sseed / 2147483648.0) * env * 8000.0);
+                    pcm_buf[i * CH] = pcm_buf[i * CH + 1] = s16;
+                }
+                ana_block(&aswell, pcm_buf, PERIOD, t);
+            }
+            assert(bpm_weight(&aswell) == 0.0);
+            /* genuine fast 165 BPM track near lag_lo still locks cleanly via sharp peak prominence */
+            Ana afast; ana_init(&afast);
+            long long sidx_f = 0;
+            for (int blk = 0; blk < 750; blk++) {
+                long long t = blk * 1000LL * PERIOD / rate;
+                for (int i = 0; i < PERIOD; i++, sidx_f++) {
+                    double ts = sidx_f / (double)rate;
+                    double ph = fmod(ts, 60.0 / 165.0);
+                    double sig = (0.50 * sin(2 * M_PI * 75.0 * ph) + 0.30 * sin(2 * M_PI * 1800.0 * ph)) * exp(-ph * 26.0);
+                    short s16 = (short)lround(sig * 20000.0);
+                    pcm_buf[i * CH] = pcm_buf[i * CH + 1] = s16;
+                }
+                ana_block(&afast, pcm_buf, PERIOD, t);
+            }
+            assert(fabs(afast.bpm - 165.0) < 2.5 && afast.bpm_conf > 0.50);
         }
 
         /* Predictive beat lead-time compensation: fires ~70 ms ahead of locked 120 BPM kicks without double-firing,
@@ -1205,6 +1236,36 @@ int main(void) {
             helper_stop_idle();                         /* parked standby frees LampHelper and allows clean wake */
             assert(helper_pid == 0 && helper_failed == 0);
             assert(hev_status(72, &hv) && hv == 180 && helper_pid > 0 && helper_pid != first_hpid);
+
+            /* coalescing async lamp writer never blocks on helper_mu and drains cleanly before synchronous commands */
+            lamp_q_start();
+            pthread_mutex_lock(&helper_mu);
+            long long q_t0 = now_ms();
+            light_rgb(1, 2, 3, 0);
+            light_rgb(4, 5, 6, 0);
+            light_bright_raw(3, 0);
+            light_bright_raw(9, 0);
+            assert(now_ms() - q_t0 < 25);               /* zero stall even while helper_mu is held */
+            pthread_mutex_unlock(&helper_mu);
+            /* wait for coalesced batch to flush through mock helper, then issue synchronous restore */
+            for (int w = 0; w < 100; w++) {
+                pthread_mutex_lock(&lamp_q_mu);
+                int idle = !lamp_q_has_rgb && !lamp_q_has_br && !lamp_q_busy;
+                pthread_mutex_unlock(&lamp_q_mu);
+                if (idle) break;
+                usleep(5 * 1000);
+            }
+            light_rgb(7, 8, 9, 1);
+            char hbuf[4096] = "";
+            FILE *hlf = fopen(hlog, "r");
+            assert(hlf != NULL);
+            size_t hn = fread(hbuf, 1, sizeof hbuf - 1, hlf);
+            hbuf[hn] = 0;
+            fclose(hlf);
+            assert(strstr(hbuf, "rgb 4 5 6\n") != NULL);
+            assert(strstr(hbuf, "cfg 5 9\n") != NULL);
+            assert(strstr(hbuf, "rgb 7 8 9 sync\n") != NULL);
+            lamp_q_stop_join();
 
             helper_stop();
             helper_cmd_override = NULL;

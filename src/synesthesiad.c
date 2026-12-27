@@ -821,18 +821,21 @@ static void reap(void) {
     }
 }
 static void wait_pending(void) { reap(); if (pending_pid) { waitpid(pending_pid, NULL, 0); pending_pid = 0; } }
+static void lamp_q_discard_and_drain(void);
 static void helper_stop_locked(void) {
     if (helper_in >= 0) { close(helper_in); helper_in = -1; }
     if (helper_out >= 0) { close(helper_out); helper_out = -1; }
     if (helper_pid > 0) { kill(helper_pid, SIGTERM); waitpid(helper_pid, NULL, 0); helper_pid = 0; }
 }
 static void helper_stop(void) {
+    lamp_q_discard_and_drain();
     pthread_mutex_lock(&helper_mu);
     helper_stop_locked();
     pthread_mutex_unlock(&helper_mu);
 }
 /* Stop LampHelper while parked/asleep to free ~38 MB app_process RSS; allow clean restart on wake. */
 static void helper_stop_idle(void) {
+    lamp_q_discard_and_drain();
     pthread_mutex_lock(&helper_mu);
     int was_up = helper_pid > 0;
     helper_stop_locked();
@@ -928,7 +931,6 @@ static int helper_start_locked(void) {
     return 1;
 }
 static int helper_send(const char *cmd, int wait_for_it) {
-    reap();
     pthread_mutex_lock(&helper_mu);
     if (!helper_start_locked()) { pthread_mutex_unlock(&helper_mu); return 0; }
     size_t len = strlen(cmd);
@@ -1003,9 +1005,7 @@ static void enc(char *buf, size_t n, int v) { snprintf(buf, n, "%d", ((v >> 8) &
 static struct { int colours, brights, sessions; double peak_db; } totals = {0, 0, 0, -200};
 static int last_rgb[3] = {-1, -1, -1}, last_raw = -1;    /* since we last took the lamp over */
 
-static void light_rgb(int r, int g, int b, int wait_for_it) {
-    if (C.dry) { say("DRY rgb %d %d %d", r, g, b); return; }
-    totals.colours++; last_rgb[0] = r; last_rgb[1] = g; last_rgb[2] = b;
+static void light_rgb_now(int r, int g, int b, int wait_for_it, int fallback_wait) {
     char cmd[64];
     snprintf(cmd, sizeof cmd, "rgb %d %d %d%s\n", r, g, b, wait_for_it ? " sync" : "");
     if (helper_send(cmd, wait_for_it)) return;
@@ -1014,18 +1014,123 @@ static void light_rgb(int r, int g, int b, int wait_for_it) {
     /* service call <svc> 78  i32 2 i32 <r>  i32 2 i32 <g>  i32 2 i32 <b>   (byte[2] = length, packed bytes) */
     char *a[] = {C.service_bin, "call", C.svc_name, "78",
                  "i32", "2", "i32", er, "i32", "2", "i32", eg, "i32", "2", "i32", eb, NULL};
-    pid_t p = spawn(a, -1, wait_for_it);
-    if (!wait_for_it) pending_pid = p;
+    pid_t p = spawn(a, -1, wait_for_it || fallback_wait);
+    if (!wait_for_it && !fallback_wait) pending_pid = p;
 }
-static void light_config(int mode, int data, int wait_for_it) {
-    if (C.dry) { say("DRY config mode %d data %d", mode, data); return; }
+static void light_config_now(int mode, int data, int wait_for_it, int fallback_wait) {
     char cmd[64];
     snprintf(cmd, sizeof cmd, "cfg %d %d%s\n", mode, data, wait_for_it ? " sync" : "");
     if (helper_send(cmd, wait_for_it)) return;
     char m[16], v[16]; snprintf(m, sizeof m, "%d", mode); snprintf(v, sizeof v, "%d", data);
     char *a[] = {C.service_bin, "call", C.svc_name, "77", "i32", m, "i32", v, NULL};
-    pid_t p = spawn(a, -1, wait_for_it);
-    if (!wait_for_it) pending_pid = p;
+    pid_t p = spawn(a, -1, wait_for_it || fallback_wait);
+    if (!wait_for_it && !fallback_wait) pending_pid = p;
+}
+
+/* Coalescing async writer for fire-and-forget (wait_for_it == 0) RGB and brightness commands so the 10.67 ms PCM
+   capture loop never blocks on helper_mu during energy_thread's HEV Binder queries or LampHelper Dalvik GC pauses.
+   Only the freshest pending RGB and brightness (mode 5) are retained; intermediate values drop cleanly under load. */
+static pthread_mutex_t lamp_q_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lamp_q_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t lamp_q_th;
+static int lamp_q_running = 0, lamp_q_stop = 0, lamp_q_busy = 0;
+static int lamp_q_has_rgb = 0, lamp_q_r, lamp_q_g, lamp_q_b;
+static int lamp_q_has_br = 0, lamp_q_br;
+
+static void *lamp_writer_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        int do_rgb = 0, r = 0, g = 0, b = 0;
+        int do_br = 0, br = 0;
+        pthread_mutex_lock(&lamp_q_mu);
+        while (!lamp_q_stop && !lamp_q_has_rgb && !lamp_q_has_br)
+            pthread_cond_wait(&lamp_q_cv, &lamp_q_mu);
+        if (lamp_q_stop) {
+            lamp_q_has_rgb = lamp_q_has_br = 0;
+            pthread_mutex_unlock(&lamp_q_mu);
+            break;
+        }
+        if (lamp_q_has_rgb) { do_rgb = 1; r = lamp_q_r; g = lamp_q_g; b = lamp_q_b; lamp_q_has_rgb = 0; }
+        if (lamp_q_has_br) { do_br = 1; br = lamp_q_br; lamp_q_has_br = 0; }
+        lamp_q_busy = 1;
+        pthread_mutex_unlock(&lamp_q_mu);
+
+        if (do_rgb) light_rgb_now(r, g, b, 0, 1);
+        if (do_br) light_config_now(5, br, 0, 1);
+
+        pthread_mutex_lock(&lamp_q_mu);
+        lamp_q_busy = 0;
+        pthread_cond_broadcast(&lamp_q_cv);
+        pthread_mutex_unlock(&lamp_q_mu);
+    }
+    return NULL;
+}
+static void lamp_q_start(void) {
+    pthread_mutex_lock(&lamp_q_mu);
+    if (lamp_q_running) { pthread_mutex_unlock(&lamp_q_mu); return; }
+    lamp_q_stop = 0; lamp_q_busy = 0;
+    lamp_q_has_rgb = lamp_q_has_br = 0;
+    pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 256 * 1024);
+    if (pthread_create(&lamp_q_th, &at, lamp_writer_thread, NULL) == 0)
+        lamp_q_running = 1;
+    pthread_attr_destroy(&at);
+    pthread_mutex_unlock(&lamp_q_mu);
+}
+static void lamp_q_discard_and_drain(void) {
+    pthread_mutex_lock(&lamp_q_mu);
+    if (!lamp_q_running) { pthread_mutex_unlock(&lamp_q_mu); return; }
+    lamp_q_has_rgb = 0;
+    lamp_q_has_br = 0;
+    while (lamp_q_busy) pthread_cond_wait(&lamp_q_cv, &lamp_q_mu);
+    pthread_mutex_unlock(&lamp_q_mu);
+}
+static void lamp_q_stop_join(void) {
+    pthread_mutex_lock(&lamp_q_mu);
+    if (!lamp_q_running) { pthread_mutex_unlock(&lamp_q_mu); return; }
+    lamp_q_stop = 1;
+    lamp_q_has_rgb = 0;
+    lamp_q_has_br = 0;
+    pthread_cond_broadcast(&lamp_q_cv);
+    pthread_mutex_unlock(&lamp_q_mu);
+    pthread_join(lamp_q_th, NULL);
+    pthread_mutex_lock(&lamp_q_mu);
+    lamp_q_running = 0;
+    lamp_q_stop = 0;
+    lamp_q_busy = 0;
+    pthread_mutex_unlock(&lamp_q_mu);
+}
+
+static void light_rgb(int r, int g, int b, int wait_for_it) {
+    if (C.dry) { say("DRY rgb %d %d %d", r, g, b); return; }
+    totals.colours++; last_rgb[0] = r; last_rgb[1] = g; last_rgb[2] = b;
+    if (!wait_for_it && lamp_q_running) {
+        pthread_mutex_lock(&lamp_q_mu);
+        if (lamp_q_running && !lamp_q_stop) {
+            lamp_q_r = r; lamp_q_g = g; lamp_q_b = b; lamp_q_has_rgb = 1;
+            pthread_cond_signal(&lamp_q_cv);
+            pthread_mutex_unlock(&lamp_q_mu);
+            return;
+        }
+        pthread_mutex_unlock(&lamp_q_mu);
+    }
+    if (wait_for_it) lamp_q_discard_and_drain();
+    light_rgb_now(r, g, b, wait_for_it, 0);
+}
+static void light_config(int mode, int data, int wait_for_it) {
+    if (C.dry) { say("DRY config mode %d data %d", mode, data); return; }
+    if (!wait_for_it && mode == 5 && lamp_q_running) {
+        pthread_mutex_lock(&lamp_q_mu);
+        if (lamp_q_running && !lamp_q_stop) {
+            lamp_q_br = data; lamp_q_has_br = 1;
+            pthread_cond_signal(&lamp_q_cv);
+            pthread_mutex_unlock(&lamp_q_mu);
+            return;
+        }
+        pthread_mutex_unlock(&lamp_q_mu);
+    }
+    if (wait_for_it) lamp_q_discard_and_drain();
+    light_config_now(mode, data, wait_for_it, 0);
 }
 static void light_bright_raw(int raw, int wait_for_it) {
     if (!C.dry) { totals.brights++; last_raw = raw; }
@@ -1599,6 +1704,23 @@ static void ana_init(Ana *a) {
     a->rep_ref = 50;
 }
 
+/* Local lag-domain prominence above wider flanks [L-10..L-6] and [L+6..L+10] (clamping negative flank troughs to 0).
+   Distinguishes sharp beat periodicity spikes from flat/sloping slow-volume-swell shelves without attenuating real peaks. */
+static double ac_local_prom(const double *arr, int L, int ac_lo, int max_lag) {
+    int l1 = L - 10, l2 = L - 6;
+    if (l1 < ac_lo) l1 = ac_lo;
+    if (l2 < ac_lo) l2 = ac_lo;
+    int r1 = L + 6, r2 = L + 10;
+    if (r1 > max_lag) r1 = max_lag;
+    if (r2 > max_lag) r2 = max_lag;
+    double ls = 0.0, rs = 0.0;
+    int lc = 0, rc = 0;
+    for (int k = l1; k <= l2; k++) { ls += arr[k]; lc++; }
+    for (int k = r1; k <= r2; k++) { rs += arr[k]; rc++; }
+    double bg = 0.5 * ((lc > 0 ? ls / lc : 0.0) + (rc > 0 ? rs / rc : 0.0));
+    return arr[L] - (bg > 0.0 ? bg : 0.0);
+}
+
 /* Multi-band periodicity-weighted autocorrelation comb over ~7 s of per-bin log-spectral onset flux (65..174 BPM). */
 static void ana_update_bpm(Ana *a) {
     int N = a->flux_filled;
@@ -1608,6 +1730,9 @@ static void ana_update_bpm(Ana *a) {
     if (lag_lo < 8) lag_lo = 8;
     if (lag_hi > N / 2 - 2) lag_hi = N / 2 - 2;
     if (lag_hi <= lag_lo + 2) return;
+    int ac_lo = lag_lo - 10;
+    if (ac_lo < 14) ac_lo = 14;
+    if (ac_lo > lag_lo - 1) ac_lo = lag_lo - 1;
     int max_lag = 4 * lag_hi + 1;
     if (max_lag > N - 16) max_lag = N - 16;
 
@@ -1628,23 +1753,26 @@ static void ana_update_bpm(Ana *a) {
         if (r0 / N < 1e-6) continue;
         valid_ch++;
         memset(rv, 0, sizeof(double) * (max_lag + 1));
-        for (int L = lag_lo - 1; L <= max_lag; L++) {
+        for (int L = ac_lo; L <= max_lag; L++) {
             double s = 0.0; int cnt = N - L;
             for (int i = 0; i < cnt; i++) s += (double)x[i] * x[i + L];
             rv[L] = (s / cnt) / (r0 / N);
         }
-        /* Weight each band by its own peak periodicity above the noise floor so a clean kick or hi-hat
-           register isn't diluted by a busy/washy band, while broadband noise stays near zero in all bands. */
+        /* Weight each band by its own prominent periodic peak above the noise floor so a clean kick or hi-hat
+           register isn't diluted by a busy/washy band or a slow volume-swell shelf in another band. */
         double pk = 0.0;
         for (int L = lag_lo; L <= lag_hi; L++) {
-            double c2 = (2 * L <= max_lag && rv[2 * L] > 0) ? 0.55 * rv[2 * L] : 0.0;
-            double c4 = (4 * L <= max_lag && rv[4 * L] > 0) ? 0.30 * rv[4 * L] : 0.0;
-            double v = rv[L] + c2 + c4;
+            if (rv[L] < rv[L - 1] || rv[L] < rv[L + 1]) continue;
+            double pr = ac_local_prom(rv, L, ac_lo, max_lag);
+            if (pr < 0.07) continue;
+            double pr2 = (2 * L <= max_lag) ? ac_local_prom(rv, 2 * L, ac_lo, max_lag) : 0.0;
+            double pr4 = (4 * L <= max_lag) ? ac_local_prom(rv, 4 * L, ac_lo, max_lag) : 0.0;
+            double v = pr + (pr2 > 0.0 ? 0.55 * pr2 : 0.0) + (pr4 > 0.0 ? 0.30 * pr4 : 0.0);
             if (v > pk) pk = v;
         }
-        double excess = pk > 0.14 ? pk - 0.14 : 0.0;
+        double excess = pk > 0.12 ? pk - 0.12 : 0.0;
         double bw = excess * excess + 1e-4;
-        for (int L = lag_lo - 1; L <= max_lag; L++) r[L] += bw * rv[L];
+        for (int L = ac_lo; L <= max_lag; L++) r[L] += bw * rv[L];
         w_tot += bw;
     }
     if (!valid_ch || w_tot <= 0.0) {
@@ -1653,9 +1781,10 @@ static void ana_update_bpm(Ana *a) {
         if (a->bpm_conf < 0.08) { a->bpm_conf = 0; a->bpm = 0; }
         return;
     }
-    for (int L = lag_lo - 1; L <= max_lag; L++) r[L] /= w_tot;
+    for (int L = ac_lo; L <= max_lag; L++) r[L] /= w_tot;
 
-    int best_L = lag_lo;
+    int best_L = -1;
+    double best_sc = -1e9;
     for (int L = lag_lo - 1; L <= lag_hi + 1 && L <= max_lag; L++) {
         double c2 = (2 * L <= max_lag && r[2 * L] > 0) ? 0.55 * r[2 * L] : 0.0;
         double c3 = (3 * L <= max_lag && r[3 * L] > 0) ? 0.18 * r[3 * L] : 0.0;
@@ -1666,7 +1795,17 @@ static void ana_update_bpm(Ana *a) {
         if (a->bpm_conf >= 0.55 && a->bpm > 50.0 && fabs(cand - a->bpm) < 5.5) prior *= 1.32;
         else if (a->bpm_conf >= 0.30 && a->bpm > 50.0 && fabs(cand - a->bpm) < 5.0) prior *= 1.15;
         score[L] = (r[L] + c2 + c3 + c4) * prior;
-        if (L >= lag_lo && L <= lag_hi && score[L] > score[best_L]) best_L = L;
+    }
+    for (int L = lag_lo; L <= lag_hi; L++) {
+        if (r[L] < r[L - 1] || r[L] < r[L + 1]) continue;
+        if (ac_local_prom(r, L, ac_lo, max_lag) < 0.07) continue;
+        if (score[L] > best_sc) { best_sc = score[L]; best_L = L; }
+    }
+    if (best_L < 0) {
+        a->bpm_conf *= 0.82;
+        a->bpm_pend_n = 0;
+        if (a->bpm_conf < 0.08) { a->bpm_conf = 0; a->bpm = 0; }
+        return;
     }
     /* subharmonic guard: fold 1:2 kick/snare cycle or 2:3 dotted-quarter into 96..160 BPM unless already locked here */
     double cand_best = 60000.0 / (best_L * BLOCK_MS);
@@ -1675,10 +1814,18 @@ static void ana_update_bpm(Ana *a) {
         static const int sh_num[2] = {1, 2}, sh_den[2] = {2, 3};
         static const double sh_min_r[2] = {0.18, 0.16}, sh_min_sc[2] = {0.52, 0.84};
         for (int si = 0; si < 2; si++) {
-            int sub_L = (int)lround((double)best_L * sh_num[si] / sh_den[si]);
+            int sub_c = (int)lround((double)best_L * sh_num[si] / sh_den[si]);
+            int sub_L = sub_c;
+            for (int d = -1; d <= 1; d++) {
+                int cand_L = sub_c + d;
+                if (cand_L >= lag_lo && cand_L <= lag_hi && r[cand_L] > r[sub_L]) sub_L = cand_L;
+            }
             if (sub_L >= lag_lo && sub_L <= lag_hi) {
                 double cand_fast = 60000.0 / (sub_L * BLOCK_MS);
-                if (cand_fast >= 96.0 && cand_fast <= 160.0 && r[sub_L] >= sh_min_r[si] && score[sub_L] >= sh_min_sc[si] * score[best_L]) {
+                if (cand_fast >= 96.0 && cand_fast <= 160.0 &&
+                    r[sub_L] >= r[sub_L - 1] && r[sub_L] >= r[sub_L + 1] &&
+                    ac_local_prom(r, sub_L, ac_lo, max_lag) >= 0.07 &&
+                    r[sub_L] >= sh_min_r[si] && score[sub_L] >= sh_min_sc[si] * score[best_L]) {
                     best_L = sub_L;
                     break;
                 }
@@ -4267,6 +4414,7 @@ int main(int argc, char **argv) {
     GaugeDrv gd; memset(&gd, 0, sizeof gd);
     char gd_mode[32] = "";
     energy_start();
+    lamp_q_start();
 
     while (!stop_flag) {
         meter_accept();
@@ -4552,6 +4700,7 @@ int main(int argc, char **argv) {
     say("stopping");
     if (tune.active || tune.req_sec > 0) tune_finish("daemon_stopped");
     /* HMG-API's stop reaches the helper too (same process group): the putting back goes through service call */
+    lamp_q_stop_join();
     helper_stop(); helper_failed = 1;
     history_stop();
     if (lights_active) restore_base();
