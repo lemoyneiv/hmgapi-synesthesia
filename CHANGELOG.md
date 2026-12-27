@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- **Predictive beat lead-time compensation (`synesthesiad`):** when Auto BPM is locked onto active music, beat triggers now fire ~70 ms ahead of the predicted kick to offset Gen5W LIN bus and LED rise latency, gently phase-locking on each acoustic confirmation without double-firing and immediately pausing prediction on drum breakdowns or track skips.
+- **10 Hz dual-window EV power estimation (`synesthesiad`, `presets/power.conf`):** upgraded motor-Wh power calculation to per-motor change-timestamped calm (600 ms) + quick (300 ms) windows with quiet pedal-liftoff decay toward 0 kW, backed by 10 Hz (`100 ms`) 2-flag `LampHelper` Binder batching while in **Power** or **Night Drive (Power)** mode (staying 4 Hz otherwise and off while parked).
+- **Smooth dip-and-swap calm transitions (`synesthesiad`):** calm **Phase Drift** colour shifts (Fixed or Loudness brightness) now briefly dip brightness, swap RGB cleanly at the ~110 ms trough, and glide back up so distant LIN hue jumps stay smooth while beat-driven modes remain instant.
+
 ## 1.0.0
 
 - **First standalone public release of Synesthesia (`dev.lemoyne.synesthesia`)** — compatible with both **HMG-API 1.1.x (`>= 1.1.0`)** and **2.0.x** with zero bytecode hooks.

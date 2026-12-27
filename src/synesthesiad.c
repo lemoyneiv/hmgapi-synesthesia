@@ -56,7 +56,7 @@
 #include <pthread.h>
 #include <tinyalsa/asoundlib.h>
 
-#define VERSION "1.0.0"
+#define VERSION "1.0.1"
 #define BOOT_SETTLE_SEC 35
 #define WAKE_SETTLE_MS 12000
 #define LOOPBACK_DRAIN_MS 6000
@@ -1522,6 +1522,7 @@ static void ensure_dsp_tables(void) {
     }
 }
 
+#define BEAT_LEAD_MS 70
 typedef struct {
     float ring[NFFT]; int filled, zero_frames;
     float win[NWIN], re[NFFT], im[NFFT];
@@ -1534,7 +1535,8 @@ typedef struct {
     float flux_hist[BPM_HIST];
     int flux_pos, flux_filled, bpm_tick;
     double flux_mean, flux_lp, bpm, bpm_conf, quiet_ms;
-    long long bpm_anchor_ms;
+    long long bpm_anchor_ms, last_real_beat, pred_beat_ms, pred_target_ms;
+    int real_streak;
     double band_e[MAXBANDS], band_ref[MAXBANDS], band_score[MAXBANDS];
     long long last_band_sw;
     double mid_env, mid_ref;     /* duet/ember: vocal/harmonic midrange presence (250-4200 Hz) */
@@ -1563,6 +1565,9 @@ static void ana_init(Ana *a) {
     a->last_band_sw = -100000;
     a->last_beat = -100000;
     a->bpm_anchor_ms = -100000;
+    a->last_real_beat = -100000;
+    a->pred_beat_ms = -100000;
+    a->pred_target_ms = -100000;
     a->beat_armed = 1;
     a->cent_smooth = 2.8;
     a->cent_ref = 2.8;
@@ -1833,6 +1838,9 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
         if (a->quiet_ms >= 450.0) {   /* CarPlay / AA track-skip gap: start the next song with a clean tempo slate */
             a->flux_pos = 0; a->flux_filled = 0; a->bpm_tick = 0;
             a->flux_mean = 0; a->flux_lp = 0; a->bpm = 0; a->bpm_conf = 0;
+            a->bpm_anchor_ms = -100000; a->last_real_beat = -100000;
+            a->pred_beat_ms = -100000; a->pred_target_ms = -100000;
+            a->real_streak = 0;
         } else {
             a->flux_lp *= 0.5;
             a->flux_hist[a->flux_pos] = 0.0f;
@@ -1846,7 +1854,7 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
     double accent = eb + 0.65 * flux;   /* sharp percussive attacks punch cleanly above sustained sub-bass */
     a->beat_fast = accent > a->beat_fast ? accent : 0.45 * a->beat_fast + 0.55 * eb;
     a->beat_density *= exp(-BLOCK_MS / 2400.0);
-    if (t - a->last_beat < 45) {
+    if (t - a->last_real_beat < 45) {
         if (0.50 * eb > a->beat_ref_floor) a->beat_ref_floor = 0.50 * eb;
     } else {
         a->beat_ref_floor *= exp(-BLOCK_MS / eff_ref_tau_ms(a));
@@ -1872,11 +1880,60 @@ static Frame ana_block(Ana *a, const short *buf, int frames, long long t) {
     double excess_bps = (a->beat_density / 2.4) - tgt_bps;
     if (excess_bps > 0.0) eff_sens *= (1.0 + 0.50 * excess_bps);
 
+    /* expire an unconfirmed predictive beat (e.g. drum breakdown) so we never hallucinate beats */
+    if (a->pred_beat_ms >= 0 && t > a->pred_target_ms + 90) {
+        a->pred_beat_ms = -100000;
+        a->pred_target_ms = -100000;
+        a->real_streak = 0;
+    }
+
     if (f.db > C.silence_db && a->beat_armed && rising && accent > a->beat_ref_floor
-        && f.beat_ratio * 100 > eff_sens && t - a->last_beat >= eff_min_beat_ms(a)) {
-        f.beat = 1; a->last_beat = t; a->bpm_anchor_ms = t; a->beat_armed = 0;
-        a->beat_density += 1.0;
-        if (0.50 * eb > a->beat_ref_floor) a->beat_ref_floor = 0.50 * eb;
+        && f.beat_ratio * 100 > eff_sens && t - a->last_real_beat >= eff_min_beat_ms(a)) {
+        if (a->pred_beat_ms >= 0 && t >= a->pred_beat_ms && t <= a->pred_target_ms + 90) {
+            /* acoustic confirmation of the predicted beat: phase-lock anchor gently without double-firing */
+            long long err = t - a->pred_target_ms;
+            if (llabs(err) <= 60) a->bpm_anchor_ms = a->pred_target_ms + (long long)lround(0.45 * (double)err);
+            else a->bpm_anchor_ms = t;
+            a->last_real_beat = t;
+            a->pred_beat_ms = -100000;
+            a->pred_target_ms = -100000;
+            a->beat_armed = 0;
+            if (a->real_streak < 8) a->real_streak++;
+            if (0.50 * eb > a->beat_ref_floor) a->beat_ref_floor = 0.50 * eb;
+        } else {
+            if (a->bpm >= 60.0 && a->bpm_conf >= 0.45 && a->last_real_beat >= 0) {
+                double T = 60000.0 / a->bpm;
+                double dt = (double)(t - a->last_real_beat);
+                if (fabs(dt - T) <= 0.18 * T || fabs(dt - 2.0 * T) <= 0.18 * T) {
+                    if (a->real_streak < 8) a->real_streak++;
+                } else {
+                    a->real_streak = 1;
+                }
+            } else {
+                a->real_streak = 1;
+            }
+            f.beat = 1; a->last_beat = t; a->last_real_beat = t; a->bpm_anchor_ms = t; a->beat_armed = 0;
+            a->pred_beat_ms = -100000; a->pred_target_ms = -100000;
+            a->beat_density += 1.0;
+            if (0.50 * eb > a->beat_ref_floor) a->beat_ref_floor = 0.50 * eb;
+        }
+    }
+
+    /* predictive lead-time trigger: fire BEAT_LEAD_MS ahead of a locked beat grid to offset LIN + LED rise lag */
+    if (!f.beat && a->pred_beat_ms < 0 && C.auto_bpm && a->bpm >= 60.0 && a->bpm <= 174.0
+        && a->bpm_conf >= 0.48 && a->real_streak >= 3 && f.db > C.silence_db + 3.0
+        && a->bpm_anchor_ms >= 0 && a->last_real_beat >= 0) {
+        double T = 60000.0 / a->bpm;
+        long long next_beat = a->bpm_anchor_ms + (long long)lround(T);
+        if (t >= next_beat - BEAT_LEAD_MS && t <= next_beat - 15
+            && t - a->last_real_beat <= (long long)(1.85 * T)
+            && t - a->last_beat >= eff_min_beat_ms(a)) {
+            f.beat = 1;
+            a->last_beat = t;
+            a->pred_beat_ms = t;
+            a->pred_target_ms = next_beat;
+            a->beat_density += 1.0;
+        }
     }
     double eb_capped = eb > 4.0 * a->beat_slow ? 4.0 * a->beat_slow : eb;
     a->beat_slow += alpha_slow * (eb_capped - a->beat_slow);
@@ -2002,6 +2059,7 @@ static int loud_level(Ana *a, int cur_level, double db) {
 }
 
 /* ---------- light driver ---------- */
+#define DIP_HALF_MS 110
 typedef struct {
     int idx;
     int sent_idx, sent_level;   /* sent_idx holds the 27-bit packed RGB last sent */
@@ -2010,6 +2068,8 @@ typedef struct {
     double pulse;
     long long flash_until, pulse_hold_until, bar_swell_until, last_drift_ms;
     int beat_count, drift_step, was_flashing;
+    int dip_pending, dip_to_idx;   /* calm drift dip-and-swap: 0=idle, 1=dipping, 2=rising after swap */
+    long long dip_start_ms;
 } Drv;
 
 static int gcd_int(int a, int b) { while (b) { int r = a % b; a = b; b = r; } return a; }
@@ -2109,6 +2169,9 @@ static void drive(Drv *d, Ana *a, Frame f, long long t) {
     int flash_ended = d->was_flashing && !flashing;
     d->was_flashing = flashing;
 
+    int dip_snap = 0;
+    if (strcmp(C.mode, "drift")) d->dip_pending = 0;
+
     if (!strcmp(C.mode, "spectrum")) {
         if (f.band >= 0) { wr = C.bands[f.band].r; wg = C.bands[f.band].g; wb = C.bands[f.band].b; want_idx = 1000 + f.band; }
         want_level = C.bright_fixed ? C.bright_max : use_bpulse ? bp_level : (use_flash && flashing) ? C.bright_max : use_flash ? C.bright_min : loud_level(a, d->sent_level, f.db);
@@ -2170,14 +2233,70 @@ static void drive(Drv *d, Ana *a, Frame f, long long t) {
             d->drift_step++;
             d->last_drift_ms = t;
         }
-        want_idx = drift_wheel_at(C.drift_theme, d->drift_step);
-        d->idx = want_idx;
-        if (C.bright_fixed) want_level = C.bright_max;
-        else if (use_bpulse) want_level = bp_level;
-        else if (use_flash) want_level = flashing ? C.bright_max : C.bright_min;
+        int target_idx = drift_wheel_at(C.drift_theme, d->drift_step);
+        int base_level;
+        if (C.bright_fixed) base_level = C.bright_max;
+        else if (use_bpulse) base_level = bp_level;
+        else if (use_flash) base_level = flashing ? C.bright_max : C.bright_min;
         else {
-            want_level = loud_level(a, d->sent_level, f.db);
-            if (t < d->bar_swell_until && want_level < C.bright_max) want_level++;
+            base_level = loud_level(a, d->dip_pending ? -1 : d->sent_level, f.db);
+            if (t < d->bar_swell_until && base_level < C.bright_max) base_level++;
+        }
+        if (use_bpulse || use_flash) {
+            d->dip_pending = 0;
+            want_idx = target_idx;
+            d->idx = want_idx;
+            want_level = base_level;
+        } else {
+            /* Calm Phase Drift: dip brightness briefly, swap RGB cleanly at the trough, then glide back up */
+            int dip_drop = base_level >= 6 ? 4 : base_level >= 3 ? 2 : 1;
+            int trough = clampi(base_level - dip_drop, 1, base_level);
+            if (d->dip_pending == 0) {
+                if (d->sent_idx >= 0 && target_idx != d->idx && base_level >= 2) {
+                    d->dip_pending = 1;
+                    d->dip_to_idx = target_idx;
+                    d->dip_start_ms = t;
+                    want_idx = d->idx;
+                    want_level = trough;
+                    dip_snap = 1;
+                } else {
+                    want_idx = target_idx;
+                    d->idx = want_idx;
+                    want_level = base_level;
+                }
+            } else if (d->dip_pending == 1) {
+                d->dip_to_idx = target_idx;
+                dip_snap = 1;
+                if (t - d->dip_start_ms < DIP_HALF_MS) {
+                    want_idx = d->idx;
+                    want_level = trough;
+                } else {
+                    d->idx = d->dip_to_idx;
+                    want_idx = d->idx;
+                    d->dip_pending = 2;
+                    d->dip_start_ms = t;
+                    want_level = trough;
+                }
+            } else {
+                dip_snap = 1;
+                if (target_idx != d->idx && t - d->dip_start_ms >= DIP_HALF_MS) {
+                    d->dip_pending = 1;
+                    d->dip_to_idx = target_idx;
+                    d->dip_start_ms = t;
+                    want_idx = d->idx;
+                    want_level = trough;
+                } else if (t - d->dip_start_ms < 35) {
+                    want_idx = d->idx;
+                    want_level = trough;
+                } else if (t - d->dip_start_ms < DIP_HALF_MS) {
+                    want_idx = d->idx;
+                    want_level = (trough + base_level) / 2;
+                } else {
+                    d->dip_pending = 0;
+                    want_idx = d->idx;
+                    want_level = base_level;
+                }
+            }
         }
     } else if (!strcmp(C.mode, "nightdrive")) {
         double p = pulse_env_step(d, a, f, t);
@@ -2207,7 +2326,7 @@ static void drive(Drv *d, Ana *a, Frame f, long long t) {
     int beat_iv = C.min_interval_ms < BEAT_GUARD_MS ? C.min_interval_ms : BEAT_GUARD_MS;
     int base_col_iv = C.min_interval_ms;
     if (!strcmp(C.mode, "synesthesia") && base_col_iv < 110) base_col_iv = 110;
-    int col_iv = (f.beat || (fast_col_mode && flash_ended)) ? beat_iv : base_col_iv;
+    int col_iv = (f.beat || (fast_col_mode && flash_ended) || dip_snap) ? beat_iv : base_col_iv;
     int key = want_idx < 0 ? -1 : ((wr & 0x1ff) << 18) | ((wg & 0x1ff) << 9) | (wb & 0x1ff);
     if (key >= 0 && key != d->sent_idx && t - d->last_color >= col_iv) {
         light_rgb(wr, wg, wb, 0);
@@ -2219,7 +2338,7 @@ static void drive(Drv *d, Ana *a, Frame f, long long t) {
         if (pending_pid) return;   /* through service call: the brightness waits its turn */
     }
     int flash_like = use_flash || !strcmp(C.mode, "duet");
-    int snap_bright = (f.beat && (flashing || pulse_like)) || (flash_like && flash_ended) || ((flash_like || pulse_like) && want_level == C.bright_min);
+    int snap_bright = (f.beat && (flashing || pulse_like)) || (flash_like && flash_ended) || ((flash_like || pulse_like) && want_level == C.bright_min) || dip_snap;
     int br_iv = snap_bright ? beat_iv : C.min_interval_ms;
     if (want_level != d->sent_level && t - d->last_bright >= br_iv) {
         light_bright_raw(want_level + 1, 0);
@@ -3195,24 +3314,81 @@ static int hev_status(int flag, long long *out) {
     *out = (long long)(int)(unsigned)x;
     return 1;
 }
-/* Power is the change over about 1 s, sampled 4 times a second. Over 2 s, sampled once a second, the light trailed the
-   real power by 2-3 s (drive, 2026-11-07). The totals move in whole Wh, so 1 s is ±3.6 kW: fine for colours. */
-#define PW_WINDOW_MS 1000
+/* Dual-window EV power estimator from per-motor net Wh totals (flags 71 & 72).
+   Each motor counter steps in whole Wh, so we timestamp actual Wh changes and maintain a calm
+   600 ms slope alongside a quick 300 ms slope: steady cruising stays smooth, sudden throttle or
+   regen punches snap within ~300 ms, and pedal lift-off smoothly decays toward 0 kW when ticks stop. */
+#define POWER_CALM_MS 600
+#define POWER_QUICK_MS 300
+#define POWER_REST_MS 1000
+#define POWER_TICK_MS 100
 #define ENERGY_TICK_MS 250
 #define PW_N 32
-static struct { long long t, wh; } pw[PW_N];
-static int pw_n;
-/* kW from a running total sampled over time: from the newest sample at least PW_WINDOW_MS old */
-static int power_from_samples(long long t, long long wh, double *kw) {
-    if (pw_n && (wh < pw[pw_n - 1].wh - 1000 || t < pw[pw_n - 1].t)) pw_n = 0;   /* the total was reset */
-    if (pw_n == PW_N) { memmove(pw, pw + 1, sizeof pw[0] * (PW_N - 1)); pw_n--; }
-    pw[pw_n].t = t; pw[pw_n].wh = wh; pw_n++;
-    int k = -1;
-    for (int i = pw_n - 1; i >= 0; i--) if (t - pw[i].t >= PW_WINDOW_MS) { k = i; break; }
-    if (k < 0) return 0;
-    double dt = (t - pw[k].t) / 1000.0, v = (wh - pw[k].wh) * 3.6 / dt;
-    if (dt <= 0 || v > 700 || v < -400) { pw_n = 0; return 0; }
-    *kw = v;
+typedef struct {
+    int n;
+    struct { long long t, before, wh; } at[PW_N];
+} MotorChanges;
+static MotorChanges pw_m[2];
+static long long pw_first, pw_seen[2], pw_gap;
+
+static void power_reset(void) {
+    pw_m[0].n = pw_m[1].n = 0;
+    pw_first = 0;
+    pw_seen[0] = pw_seen[1] = 0;
+    pw_gap = 0;
+}
+
+static void power_add_motor(int m, long long t, long long wh) {
+    if (m < 0 || m > 1) return;
+    MotorChanges *c = &pw_m[m];
+    if (c->n && (llabs(wh - c->at[c->n - 1].wh) > 500 || t < pw_seen[m])) power_reset();
+    if (!pw_first) pw_first = t;
+    if (c->n) pw_gap = t - pw_seen[m];
+    if (!c->n || wh != c->at[c->n - 1].wh) {
+        if (c->n == PW_N) { memmove(c->at, c->at + 1, sizeof c->at[0] * (PW_N - 1)); c->n--; }
+        c->at[c->n].before = c->n ? pw_seen[m] : t;
+        c->at[c->n].t = t;
+        c->at[c->n].wh = wh;
+        c->n++;
+    }
+    pw_seen[m] = t;
+}
+
+static double motor_kw_window(const MotorChanges *c, long long t, int over_ms) {
+    int last = c->n - 1;
+    if (last < 1) return 0.0;
+    int i = last;
+    do i--; while (i > 0 && c->at[last].t - c->at[i].t < over_ms);
+    double ms = (double)(c->at[last].t - c->at[i].t);
+    double idle = (double)(c->at[i + 1].before - c->at[i].t - POWER_REST_MS);
+    if (idle > 0.0) ms -= idle;   /* standing pause before launch: don't dilute initial pull */
+    if (ms < 1.0) return 0.0;
+    double kw = (double)(c->at[last].wh - c->at[i].wh) * 3600.0 / ms;
+    double usual = ms / (double)(last - i);
+    if (usual > POWER_REST_MS) usual = POWER_REST_MS;
+    double quiet = (double)(t - c->at[last].t);
+    if (quiet > usual + POWER_REST_MS) return 0.0;
+    if (quiet > usual) {          /* overdue next Wh tick: decay smoothly as pedal lifts off */
+        double cap = 3600.0 / (quiet - usual);
+        kw *= usual / quiet;
+        if (kw > cap) kw = cap;
+        else if (kw < -cap) kw = -cap;
+    }
+    return kw;
+}
+
+static int power_calc(long long t, double *kw) {
+    if (!pw_first || t - pw_first < POWER_CALM_MS) return 0;
+    int three = (int)(3 * pw_gap) - 20;
+    int q_win = three > POWER_QUICK_MS ? three : POWER_QUICK_MS;
+    int c_win = three > POWER_CALM_MS ? three : POWER_CALM_MS;
+    double calm = motor_kw_window(&pw_m[0], t, c_win) + motor_kw_window(&pw_m[1], t, c_win);
+    double quick = motor_kw_window(&pw_m[0], t, q_win) + motor_kw_window(&pw_m[1], t, q_win);
+    double delta = quick - calm;
+    double rough = 8.0 + fabs(calm) * 0.10;   /* whole-Wh quantization jitter tolerance */
+    if (fabs(delta) > rough) calm += delta > 0.0 ? (delta - rough) : (delta + rough);
+    if (calm > 700.0 || calm < -400.0) { power_reset(); return 0; }
+    *kw = calm;
     return 1;
 }
 /* how much a counter went up since the last sample. A drop means it restarted (or wrapped): what it reads now is what
@@ -3238,7 +3414,7 @@ static const char *energy_log_path = "/data/hmgapi/logs/synesthesia/energy.log";
 static const char *boot_id_path = "/proc/sys/kernel/random/boot_id";
 static pthread_mutex_t en_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct {
-    int have_prev, have_odo;
+    int have_prev, have_prev_gen, have_odo;
     long long prev[4];             /* last raw reading of 71, 72, 89, 90 */
     long long mot, gen;            /* this trip, Wh: net energy (71+72, regen already taken off), and regen alone */
     double clim;                   /* Wh of climate power, added up this trip */
@@ -3268,6 +3444,7 @@ static void trip_begin(void) {
     boot_id(b, sizeof b);
     pthread_mutex_lock(&en_mu);
     memset(&en, 0, sizeof en);
+    power_reset();
     en.ready = -1;
     snprintf(en.boot, sizeof en.boot, "%s", b);
     FILE *f = fopen(trip_path, "r");
@@ -3306,16 +3483,17 @@ static void units_publish(void) {
     chmod(tmp, 0644);
     rename(tmp, units_path);
 }
-/* one sample: the motor values 4 times a second for power; READY, odometer and climate (full) once a second.
-   Called by the thread, and straight from the tests. */
-static void energy_sample(int full) {
+/* one sample: motor Wh (2 flags at 10 Hz when fast_only, 4 flags at 4 Hz otherwise); READY, odometer,
+   climate and units (full) once a second. Called by the thread, and straight from the tests. */
+static void energy_sample_ex(int full, int fast_only) {
     static const int batch_flags[8] = {71, 72, 89, 90, 44, 31, 66, 12};
-    long long bvals[8] = {0}, raw[4], odo = -1, clim_w = -1, rdy = -1, tu = -1, t = now_ms();
-    int boks[8] = {0}, ok = 1;
-    if (helper_hev_batch(batch_flags, full ? 8 : 4, bvals, boks)) {
-        for (int i = 0; i < 4; i++) {
+    int n_motor = fast_only && !full ? 2 : 4;
+    long long bvals[8] = {0}, raw[4] = {0}, odo = -1, clim_w = -1, rdy = -1, tu = -1, t = now_ms();
+    int boks[8] = {0}, ok_net = 1, ok_gen = !fast_only || full;
+    if (helper_hev_batch(batch_flags, full ? 8 : n_motor, bvals, boks)) {
+        for (int i = 0; i < n_motor; i++) {
             raw[i] = bvals[i];
-            if (!boks[i]) ok = 0;
+            if (!boks[i]) { if (i < 2) ok_net = 0; else ok_gen = 0; }
         }
         if (full) {
             if (boks[4] && (bvals[4] == 0 || bvals[4] == 1)) rdy = bvals[4];
@@ -3328,7 +3506,12 @@ static void energy_sample(int full) {
         }
     } else {
         if (full && (!hev_status(44, &rdy) || (rdy != 0 && rdy != 1))) rdy = -1;
-        for (int i = 0; i < 4 && ok; i++) ok = hev_status(batch_flags[i], &raw[i]);
+        for (int i = 0; i < n_motor; i++) {
+            if (!hev_status(batch_flags[i], &raw[i])) {
+                if (i < 2) { ok_net = 0; break; }
+                else { ok_gen = 0; break; }
+            }
+        }
         if (full && !hev_status(31, &odo)) odo = -1;
         if (full && (!hev_status(66, &clim_w) || clim_w < 0 || clim_w > 20000)) clim_w = -1;
         if (full && hev_status(12, &tu) && (tu == 1 || tu == 2) && car_mi != (tu == 2)) {
@@ -3341,20 +3524,33 @@ static void energy_sample(int full) {
     /* the car switched on (READY) again without the head unit restarting: the cluster's Current Drive starts again, so do we */
     if (rdy == 1 && en.ready == 0) {
         en.mot = en.gen = 0; en.clim = 0; en.have_odo = 0; en.last_saved = 0;
+        power_reset();
         new_trip = 1;
     }
     if (rdy >= 0) en.ready = (int)rdy;
-    if (ok) {
+    if (ok_net) {
         if (en.have_prev) {
-            for (int i = 0; i < 4; i++) {
-                long long d = i < 2 ? net_step(en.prev[i], raw[i]) : counter_step(en.prev[i], raw[i]);
+            for (int i = 0; i < 2; i++) {
+                long long d = net_step(en.prev[i], raw[i]);
                 if (d) changed = 1;
-                if (i < 2) en.mot += d; else en.gen += d;
+                en.mot += d;
             }
         }
-        memcpy(en.prev, raw, sizeof raw); en.have_prev = 1;
+        en.prev[0] = raw[0]; en.prev[1] = raw[1]; en.have_prev = 1;
+        power_add_motor(0, t, raw[0]);
+        power_add_motor(1, t, raw[1]);
         double kw;
-        if (power_from_samples(t, en.mot, &kw)) { en.kw = kw; en.kw_t = t; en.kw_ok = 1; }
+        if (power_calc(t, &kw)) { en.kw = kw; en.kw_t = t; en.kw_ok = 1; }
+    }
+    if (ok_gen && n_motor == 4) {
+        if (en.have_prev_gen) {
+            for (int i = 2; i < 4; i++) {
+                long long d = counter_step(en.prev[i], raw[i]);
+                if (d) changed = 1;
+                en.gen += d;
+            }
+        }
+        en.prev[2] = raw[2]; en.prev[3] = raw[3]; en.have_prev_gen = 1;
     }
     if (odo >= 0) {
         if (!en.have_odo || odo < en.odo0) { en.odo0 = odo; en.have_odo = 1; }
@@ -3366,11 +3562,12 @@ static void energy_sample(int full) {
         en.last_t = t;
     }
     if (changed) en.moved_t = t;
-    if (full && en.moved_t && t - en.moved_t < 10000 && ok) energy_log(t, raw, clim_w, odo);
+    if (full && en.moved_t && t - en.moved_t < 10000 && ok_net && ok_gen) energy_log(t, raw, clim_w, odo);
     if (new_trip || t - en.last_saved >= 30000 || (changed && t - en.last_saved >= 5000)) { trip_save(); en.last_saved = t; }
     pthread_mutex_unlock(&en_mu);
     if (new_trip) say("car is READY again: new trip");
 }
+static void energy_sample(int full) { energy_sample_ex(full, 0); }
 /* ---------- drive history, for the graphs on the Speed, Power, Efficiency and Night Drive tuning pages ----------
    Every second while the car is on, whatever mode is on: speed, power and both efficiencies, so the app can show what the
    light did, or would have done, with the colours set now. drive_0 is the current or last drive, drive_1 the one before.
@@ -3467,18 +3664,25 @@ static void history_hello(int fd) {
 }
 static void history_stop(void) { pthread_mutex_lock(&hist_mu); history_flush(); pthread_mutex_unlock(&hist_mu); }
 
+static int power_fast_mode(void) {
+    return C.enabled && (!strcmp(C.mode, "power") || (!strcmp(C.mode, "nightdrive") && !strcmp(C.nd_source, "power")));
+}
 static void *energy_thread(void *arg) {
     (void)arg;
-    long long last_hist = 0;
-    for (int n = 0; !stop_flag; n++) {
+    long long last_full = 0, last_hist = 0, last_nd_sp = 0;
+    while (!stop_flag) {
         if (!cabin_power_on || cabin_dormant) {
             usleep(500 * 1000);
             continue;
         }
         long long t0 = now_ms();
-        energy_sample(n % (1000 / ENERGY_TICK_MS) == 0);
+        int tick_ms = (power_fast_mode() && helper_pid > 0) ? POWER_TICK_MS : ENERGY_TICK_MS;
+        int full = (!last_full || t0 - last_full >= 1000);
+        if (full) last_full = t0;
+        energy_sample_ex(full, !full && tick_ms == POWER_TICK_MS);
         if (t0 - last_hist >= HISTORY_EVERY_MS) { last_hist = t0; history_tick(); }
-        if (n % 2 == 0 && C.enabled && !strcmp(C.mode, "nightdrive") && !strcmp(C.nd_source, "speed")) {
+        if (C.enabled && !strcmp(C.mode, "nightdrive") && !strcmp(C.nd_source, "speed") && (!last_nd_sp || t0 - last_nd_sp >= 500)) {
+            last_nd_sp = t0;
             double sp = 0;
             if (read_speed(&sp)) {
                 pthread_mutex_lock(&en_mu);
@@ -3486,7 +3690,7 @@ static void *energy_thread(void *arg) {
                 pthread_mutex_unlock(&en_mu);
             }
         }
-        long long left = ENERGY_TICK_MS - (now_ms() - t0);
+        long long left = tick_ms - (now_ms() - t0);
         if (left > 0) usleep(left * 1000);
     }
     return NULL;
@@ -4035,10 +4239,11 @@ int main(int argc, char **argv) {
             if (tapped) { set_loopback(0); tapped = 0; }
             cand_rate = 0; cand_since = 0;
             char want[32]; snprintf(want, sizeof want, "%s/%s", C.mode, C.eff_source);
-            if (strcmp(gd_mode, want)) { snprintf(gd_mode, sizeof gd_mode, "%s", want); gd.have = 0; gd.sent = -1; gd.last_sent = 0; pw_n = 0; }
+            if (strcmp(gd_mode, want)) { snprintf(gd_mode, sizeof gd_mode, "%s", want); gd.have = 0; gd.sent = -1; gd.last_sent = 0; pthread_mutex_lock(&en_mu); power_reset(); pthread_mutex_unlock(&en_mu); }
             energy_scale = clampi(cfg_int("trip_scale", TRIP_SCALE_DEFAULT), 10, 1000);
             gauge_step(&gd, &lights_active);
-            usleep((!strcmp(C.mode, "speed") ? SPEED_POLL_MS : !strcmp(C.mode, "power") ? ENERGY_TICK_MS : GAUGE_POLL_MS) * 1000); continue;
+            int p_ms = (!strcmp(C.mode, "power") && helper_pid > 0) ? POWER_TICK_MS : ENERGY_TICK_MS;
+            usleep((!strcmp(C.mode, "speed") ? SPEED_POLL_MS : !strcmp(C.mode, "power") ? p_ms : GAUGE_POLL_MS) * 1000); continue;
         }
         if (eq_engine_hold_active()) {
             if (!was_eq_hold) {

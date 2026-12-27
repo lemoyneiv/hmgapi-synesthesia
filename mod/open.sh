@@ -19,7 +19,7 @@ if [ -f "$MOD/mod.json" ]; then
         esac
     done < "$MOD/mod.json"
 fi
-[ -n "$VER" ] || VER=1.0.0
+[ -n "$VER" ] || VER=1.0.1
 if ! dumpsys package dev.lemoyne.synesthesia 2>/dev/null | grep -q "versionName=$VER"; then
     A=$MOD/app/Synesthesia.apk
     [ -f "$A" ] || { say "the app isn't on this unit: install Synesthesia again"; exit 1; }

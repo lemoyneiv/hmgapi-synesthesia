@@ -25,7 +25,7 @@ if [ -f "$MOD/mod.json" ]; then
         esac
     done < "$MOD/mod.json"
 fi
-[ -n "$VER" ] || VER=1.0.0
+[ -n "$VER" ] || VER=1.0.1
 
 # One-time APK verification & legacy Light Vibes cleanup (waits until boot audio and projection
 # apps have settled; zero overhead on normal boots once .apk-$VER is written and light-vibes is gone).

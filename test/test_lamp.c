@@ -115,14 +115,47 @@ int main(void) {
     C.speed_low = C.speed_high = 50;
     assert(speed_wheel_index(49) == 44 && speed_wheel_index(50) == 22);
 
-    /* power from running totals: 1000 Wh more over 2 s is 1800 kW... no: 10 Wh over 2 s is 18 kW */
-    pw_n = 0; double kw = 0;   /* (the sampler thread isn't running in this test) */
-    assert(!power_from_samples(1000, 5000, &kw));            /* one sample isn't a rate */
-    assert(!power_from_samples(1250, 5001, &kw));            /* under the 1 s window */
-    assert(power_from_samples(2000, 5005, &kw) && kw > 17.9 && kw < 18.1);   /* 5 Wh in 1 s is 18 kW */
-    assert(power_from_samples(2250, 5006, &kw) && kw > 17.9 && kw < 18.1);   /* from the 1250 sample: 5 Wh in 1 s */
-    assert(power_from_samples(3250, 5000, &kw) && kw < 0);   /* regen */
-    assert(!power_from_samples(4000, 100, &kw) && pw_n == 1); /* totals reset: start again */
+    /* Dual-window EV power from per-motor net Wh totals: steady cruise, AWD summing, fast 300 ms throttle snap,
+       regen braking, quiet pedal-liftoff decay to 0 kW, and counter reset handling */
+    power_reset(); double kw = 0;
+    power_add_motor(0, 1000, 5000); power_add_motor(1, 1000, 2000);
+    assert(!power_calc(1000, &kw));                          /* first sample: under 600 ms settle */
+    power_add_motor(0, 1200, 5001); power_add_motor(1, 1200, 2000);
+    assert(!power_calc(1200, &kw));                          /* still under 600 ms settle */
+    /* steady 18 kW on motor 0 (1 Wh every 200 ms = 5 Wh/s) + 18 kW on motor 1 = 36 kW AWD */
+    for (int s = 2; s <= 10; s++) {
+        long long ts = 1000 + s * 200LL;
+        power_add_motor(0, ts, 5000 + s);
+        power_add_motor(1, ts, 2000 + s);
+    }
+    assert(power_calc(3000, &kw) && kw > 35.5 && kw < 36.5);
+    /* sudden hard throttle punch at 10 Hz: +5 Wh per 100 ms on motor 0 (= 180 kW) -> snaps well past 120 kW in 300 ms! */
+    for (int s = 1; s <= 3; s++) {
+        long long ts = 3000 + s * 100LL;
+        power_add_motor(0, ts, 5010 + s * 5);
+        power_add_motor(1, ts, 2010);
+    }
+    assert(power_calc(3300, &kw) && kw > 120.0);
+    /* pedal lift-off: counters stop ticking -> smoothly decays below half and settles cleanly to 0 kW */
+    double kw_peak = kw;
+    for (int s = 1; s <= 4; s++) {
+        long long ts = 3300 + s * 100LL;
+        power_add_motor(0, ts, 5025);
+        power_add_motor(1, ts, 2010);
+    }
+    assert(power_calc(3700, &kw) && kw >= 0.0 && kw < kw_peak * 0.35);
+    power_add_motor(0, 4800, 5025); power_add_motor(1, 4800, 2010);
+    assert(power_calc(4800, &kw) && fabs(kw) < 1e-6);        /* settled cleanly to 0.0 kW */
+    /* regen braking: counters tick downward -> negative kW */
+    for (int s = 1; s <= 6; s++) {
+        long long ts = 4800 + s * 100LL;
+        power_add_motor(0, ts, 5025 - s * 2);
+        power_add_motor(1, ts, 2010);
+    }
+    assert(power_calc(5400, &kw) && kw < -55.0);
+    /* sudden large counter jump (> 500 Wh): resets cleanly */
+    power_add_motor(0, 5500, 100);
+    assert(!power_calc(5500, &kw) && pw_m[0].n == 1);
     /* the car's average, whatever unit it's in */
     assert(fabs(eff_convert(2, 26, 0) - 2.6) < 1e-9);
     assert(fabs(eff_convert(2, 26, 1) - 2.6 * KMH_PER_MPH) < 1e-9);
@@ -825,6 +858,40 @@ int main(void) {
         }
         assert(fabs(asub.bpm - 115.0) < 2.5 && asub.bpm_conf > 0.35);
 
+        /* Predictive beat lead-time compensation: fires ~70 ms ahead of locked 120 BPM kicks without double-firing,
+           and stops predicting cleanly if kicks drop out into a beatless breakdown */
+        {
+            Ana apred; ana_init(&apred);
+            C.auto_bpm = 1; C.sensitivity = 148; C.beat_low_hz = 40; C.beat_high_hz = 180;
+            C.beat_avg_ms = 1500; C.min_beat_ms = 200; C.silence_db = -55;
+            long long sidx2 = 0;
+            int locked_beats = 0, early_beats = 0, breakdown_beats = 0;
+            /* 0..8 s: steady 120 BPM (500 ms period); 8..11 s: steady vocal/pad breakdown with no kicks */
+            for (int blk = 0; blk < 1030; blk++) {
+                long long t = blk * 1000LL * PERIOD / rate;
+                int in_breakdown = t >= 8000;
+                for (int i = 0; i < PERIOD; i++, sidx2++) {
+                    double ts = sidx2 / (double)rate;
+                    double ph = fmod(ts, 0.5);
+                    double sig = 0.08 * sin(2 * M_PI * 330.0 * ts);
+                    if (!in_breakdown) sig += 0.70 * sin(2 * M_PI * 68.0 * ph) * exp(-ph * 24.0);
+                    short s16 = (short)lround(sig * 20000.0);
+                    pcm_buf[i * CH] = pcm_buf[i * CH + 1] = s16;
+                }
+                Frame fp = ana_block(&apred, pcm_buf, PERIOD, t);
+                if (fp.beat && t >= 4200 && t < 7800) {
+                    locked_beats++;
+                    /* distance ahead of the next 500 ms kick grid point */
+                    long long rem = 500 - (t % 500);
+                    if (rem >= 35 && rem <= 105) early_beats++;
+                }
+                if (fp.beat && t >= 8600) breakdown_beats++;
+            }
+            assert(locked_beats >= 6 && locked_beats <= 9);   /* ~7 beats over 3.6 s: zero double-triggers! */
+            assert(early_beats >= 5);                         /* beats fire ~70 ms ahead of the acoustic kicks */
+            assert(breakdown_beats == 0 && apred.real_streak == 0);   /* zero ghost beats during breakdown */
+        }
+
         /* 7. Visualizer modes on Hyundai Ioniq 5 palette (legacy drop migration, Duet pair walk, Synesthesia, Ember sparks, Phase Drift, Phase Pulse, Night Drive) */
         {   /* Legacy mode=drop config migrates cleanly to synesthesia */
             char saved_svc[sizeof C.service_bin], saved_lc[sizeof C.logcat_bin], mdir[128], mfile[160];
@@ -914,16 +981,26 @@ int main(void) {
             drive(&d, &asub, fe, 3460);
             assert(d.idx != cool_idx && d.sent_level >= 5);
         }
-        {   /* Phase Drift (8-beat steady) & Phase Pulse (2-beat Full Wheel + smooth beat-pulse brightness) */
+        {   /* Phase Drift (8-beat calm dip-and-swap) & Phase Pulse (2-beat Full Wheel + instant beat-pulse brightness) */
             snprintf(C.mode, sizeof C.mode, "drift");
             C.drift_theme = 0; C.drift_beats = 8; C.bright_fixed = 1; C.bright_min = 10; C.bright_max = 10; C.flash_on_beat = 0;
             memset(&d, 0, sizeof d); d.sent_idx = d.sent_level = -1;
             Frame fdr = {0}; fdr.db = -18; fdr.beat = 1;
             for (int b = 1; b <= 7; b++) drive(&d, &asub, fdr, 1000 + b * 400LL);
             int c7 = d.idx;
-            drive(&d, &asub, fdr, 4200);
+            assert(c7 == 69 && d.sent_level == 10 && d.dip_pending == 0);   /* holds #69 Emerald for 7 beats at steady 10 */
+            drive(&d, &asub, fdr, 4200);                                    /* beat 8: begins dip while still holding #69 */
+            assert(d.dip_pending == 1 && d.idx == 69 && d.want_level == 6 && d.sent_level == 6);
+            fdr.beat = 0;
+            drive(&d, &asub, fdr, 4260);                                    /* mid-dip: still dimmed on old colour */
+            assert(d.dip_pending == 1 && d.idx == 69 && d.sent_level == 6);
+            drive(&d, &asub, fdr, 4315);                                    /* trough (+115 ms): swaps cleanly to next hue while dimmed */
             int c8 = d.idx;
-            assert(c7 == 69 && c8 != 69 && d.want_level == 10);   /* holds #69 Emerald for 7 beats, steps on beat 8 at steady 10 */
+            assert(d.dip_pending == 2 && c8 != 69 && d.want_level == 6 && d.sent_level == 6);
+            drive(&d, &asub, fdr, 4365);                                    /* rising (+50 ms): intermediate glide step */
+            assert(d.dip_pending == 2 && d.idx == c8 && d.want_level == 8 && d.sent_level == 8);
+            drive(&d, &asub, fdr, 4430);                                    /* complete (+115 ms): back to steady 10 */
+            assert(d.dip_pending == 0 && d.idx == c8 && d.want_level == 10 && d.sent_level == 10);
 
             /* Phase Pulse: Full Wheel (theme 4) visits all 6 vivid Hyundai stock colours + beat-pulse brightness (flash_on_beat=2) */
             C.drift_theme = 4; C.drift_beats = 2; C.bright_fixed = 0; C.bright_min = 1; C.bright_max = 10; C.flash_on_beat = 2; C.pulse_decay = 40;
